@@ -1,3 +1,4 @@
+# For independent account snapshots, layer compose.audit.yml as described in ../docs/account-audit.md.
 name: pg-humming-amm
 services:
   worker:

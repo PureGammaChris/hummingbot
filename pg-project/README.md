@@ -44,6 +44,7 @@ python -m unittest discover -s tests -v
 
 - Hummingbot 接口固定在 v2.18.0，使用实际 Strategy V2 基类、预算检查和纸面连接器。配置、上游源码和固定镜像验收命令见[适配器说明](docs/hummingbot.md)。
 - PR 自动检查标题、单元测试、回放、可安装包与容器。商用资格签名与目标提交验证通过，手动发布工作流才可创建版本标签和带 SHA-256 的 Release。[交付与运维](docs/operations.md)
+- 实盘策略可按独立专户报表核验两腿敞口和现金。可选对冲策略按敞口、在途委托和等待时间确定比例与紧迫程度。用户画像与客户流分组在回放中验证。[盘中专户对账](docs/account-audit.md) · [实盘分层对冲](docs/live-hedge-retention.md)
 - 运维可读取账本、传入独立仓位和现金做对账，并用退出码接入作业调度或告警。[监控与对账](docs/monitoring.md)
 - 使用 Apache License 2.0。新增的独立回放、风险和核算模块随源码交付。[许可证](LICENSE)
 

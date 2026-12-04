@@ -1,0 +1,10 @@
+# Add alongside compose.private.yml when the strategy requires account snapshots.
+services:
+  worker:
+    volumes:
+      - type: bind
+        source: ${PG_ACCOUNT_AUDIT_DIR:?set the absolute directory written by the independent statement producer}
+        target: /run/pg-account-evidence
+        read_only: true
+        bind:
+          create_host_path: false
