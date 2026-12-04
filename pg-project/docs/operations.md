@@ -11,7 +11,7 @@ make container-check
 make hummingbot-check
 ```
 
-`make check` 执行单元测试和默认模拟回放。`make wheel` 将可安装的 Python 包写到 `dist/`，首次构建需下载 setuptools。`make container-check` 构建固定基础镜像摘要的 Linux 容器，以 UID 10001 在禁用网络的环境运行同一回放。容器以程序的退出码结束，适合一次性验收或调度任务。直接运行 `python -m pgmm replay --help` 可查当前参数。`make hummingbot-check` 使用固定摘要的 Hummingbot 镜像顺序运行模拟连接器、实盘适配器的离线请求与回报测试、连接器预检的正常与拒绝路径，首次运行需拉取镜像。Hummingbot 适配器的安装和运行见 [Hummingbot 接入说明](hummingbot.md)。
+`make check` 执行单元测试、默认模拟回放和私有网关状态恢复演练。`make wheel` 将可安装的 Python 包写到 `dist/`，首次构建需下载 setuptools。`make container-check` 构建固定基础镜像摘要的 Linux 容器，以 UID 10001 在禁用网络的环境运行同一回放。容器以程序的退出码结束，适合一次性验收或调度任务。直接运行 `python -m pgmm replay --help` 可查当前参数。`make hummingbot-check` 使用固定摘要的 Hummingbot 镜像顺序运行模拟连接器、公开连接器与私有网关实盘适配器的离线请求与回报测试、连接器预检的正常与拒绝路径，首次运行需拉取镜像。Hummingbot 适配器的安装和运行见 [Hummingbot 接入说明](hummingbot.md)。
 
 ## 从策略改动到提交
 
@@ -23,9 +23,11 @@ make hummingbot-check
 
 ## 标签与回退
 
-维护者在 main 合入候选代码、审查包版本和 CI 结果。CI 在临时 runner 中构建并测试 wheel。商用资格证据由独立运行环境为确切提交签署，仓库内只维护验证器。维护者完成验收后从 main 手动触发 **PG Qualified Release**。工作流重新运行 PG Verify，核对签名、提交及固定上游祖先，再重新构建、安装并回放该 wheel。通过这些步骤后才会创建 `pg-vMAJOR.MINOR.PATCH` 标签和 GitHub Release，包含 wheel、从同一提交导出的完整部署源码归档（包括实盘脚本、配置模板、上游框架及文档）与二者的 SHA256SUMS。对相同版本和提交的重试核对已经发布的校验和。
+维护者在 main 合入候选代码、审查包版本和 CI 结果。CI 在临时 runner 中构建并测试 wheel。商用资格证据由独立运行环境为确切提交签署，仓库内只维护验证器。维护者完成验收后从 main 手动触发 **PG Qualified Release**。工作流重新运行 PG Verify，核对签名、提交及固定上游祖先，再重新构建、安装并回放该 wheel，同时解开部署归档，检查运行入口、配置和运维工具，重跑全部核心测试与私有网关演练。通过这些步骤后才会创建 `pg-vMAJOR.MINOR.PATCH` 标签和 GitHub Release，包含 wheel、从同一提交导出的完整部署源码归档（包括实盘脚本、配置模板、上游框架及文档）与二者的 SHA256SUMS。工作流还会下载远端草稿资产，核对资产清单、字节校验和、标签目标和签名有效期后才公开 Release。对相同版本和提交的重试同样核对远端资产。
 
 GitHub 仓库管理员需在 Settings → Environments 配置 `pg-commercial-qualification`，限定 main、开启必需的独立审查并防止自行批准。在此环境添加独立签发方公钥的 Base64 值为变量 `PG_QUALIFICATION_PUBLIC_KEY_B64`，将证据 JSON 与独立签名的 Base64 值分别保存为环境 secrets `PG_QUALIFICATION_EVIDENCE_B64`、`PG_QUALIFICATION_SIGNATURE_B64`。签名私钥保留在外部签发系统。发布作业在验签时临时解码这三项，退出该步骤即删除文件；任何缺失或验证失败都会中断发布。通过仓库规则保护 main、资格验证脚本、工作流和 `pg-v*` 标签，限制手动创建或移动标签的权限。
+
+除签名公钥及证据外，维护者应将本次审批的私有连接器、部署清单和风险政策的 SHA-256 分别设为受保护环境变量 `PG_QUALIFIED_CONNECTOR_SHA256`、`PG_QUALIFIED_DEPLOYMENT_SHA256` 与 `PG_QUALIFIED_RISK_POLICY_SHA256`。按实际审批记录填入 64 位小写十六进制值。签名证据中的三个摘要必须与审批值逐项相等。轮换连接器、部署清单或风险政策时，重新执行外部验收并更新对应审批值。内部 UAT、受控实盘及 FIX 成交台账的验收细则见[私有环境部署说明](private-deployment.md)。
 
 下载同一 Release 的 wheel、源码归档和 SHA256SUMS 后，在独立目录执行：
 

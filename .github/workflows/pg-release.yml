@@ -36,8 +36,12 @@ jobs:
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.12'
-      - name: Verify private qualification for this source revision
+      - name: Verify private qualification for this deployment
+        id: qualification
         env:
+          EXPECTED_CONNECTOR: ${{ vars.PG_QUALIFIED_CONNECTOR_SHA256 }}
+          EXPECTED_DEPLOYMENT: ${{ vars.PG_QUALIFIED_DEPLOYMENT_SHA256 }}
+          EXPECTED_RISK_POLICY: ${{ vars.PG_QUALIFIED_RISK_POLICY_SHA256 }}
           EVIDENCE_B64: ${{ secrets.PG_QUALIFICATION_EVIDENCE_B64 }}
           SIGNATURE_B64: ${{ secrets.PG_QUALIFICATION_SIGNATURE_B64 }}
           PUBLIC_KEY_B64: ${{ vars.PG_QUALIFICATION_PUBLIC_KEY_B64 }}
@@ -58,6 +62,12 @@ jobs:
           python pg-project/ops/verify_qualification.py \
             --commit "$GITHUB_SHA" --evidence "$private_dir/evidence.json" \
             --signature "$private_dir/signature" --public-key "$private_dir/public.pem"
+          jq -e --arg c "$EXPECTED_CONNECTOR" --arg d "$EXPECTED_DEPLOYMENT" --arg r "$EXPECTED_RISK_POLICY" '
+            .connector_sha256 == $c and .deployment_sha256 == $d and .risk_policy_sha256 == $r
+          ' "$private_dir/evidence.json" >/dev/null
+          expires=$(jq -er .expires_at "$private_dir/evidence.json")
+          echo "expires_epoch=$(date -u --date="$expires" +%s)" >> "$GITHUB_OUTPUT"
+
       - name: Build and replay exact release wheel
         run: |
           export SOURCE_DATE_EPOCH=$(git log -1 --pretty=%ct)
@@ -66,32 +76,64 @@ jobs:
           "$RUNNER_TEMP/pgmm-release/bin/pip" install --no-index pg-project/dist/*.whl
           cd "$RUNNER_TEMP"
           pgmm-release/bin/python -m pgmm replay
-      - name: Publish tested PG version
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
+      - name: Rehearse the archived deployment source
+        id: source
         run: |
           set -eu
           tag=$(python -c 'import tomllib; print("pg-v" + tomllib.load(open("pg-project/pyproject.toml", "rb"))["project"]["version"])')
           [[ "$tag" =~ ^pg-v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           git archive --format=tar.gz --prefix="pg-humming-AMM-$tag/" \
             --output="pg-project/dist/pg-humming-AMM-$tag.tar.gz" "$GITHUB_SHA"
-          if git rev-parse --verify --quiet "refs/tags/$tag" >/dev/null; then
-            test "$(git rev-parse "refs/tags/$tag^{commit}")" = "$GITHUB_SHA"
-          else
-            gh api --method POST "repos/$GH_REPO/git/refs" -f "ref=refs/tags/$tag" -f "sha=$GITHUB_SHA" >/dev/null
+          staging=$(mktemp -d "$RUNNER_TEMP/deployment.XXXXXX")
+          tar -xzf "pg-project/dist/pg-humming-AMM-$tag.tar.gz" --strip-components=1 --directory="$staging"
+          for file in scripts/pg_live_mm.py conf/scripts/pg_live_mm.yml \
+              pg-project/ops/start_worker.py pg-project/ops/connector_preflight.py \
+              pg-project/ops/check_dropcopy.py pg-project/ops/verify_qualification.py \
+              pg-project/docs/private-deployment.md pg-project/integration/private_gateway_smoke.py; do
+            test -s "$staging/$file"
+          done
+          make -C "$staging/pg-project" check PYTHON=python
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Publish and verify exact release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ steps.source.outputs.tag }}
+          EXPIRES_EPOCH: ${{ steps.qualification.outputs.expires_epoch }}
+        run: |
+          set -eu
+          check_qualification_time() {
+            [[ "$EXPIRES_EPOCH" =~ ^[0-9]+$ ]]
+            test "$(date -u +%s)" -lt "$EXPIRES_EPOCH"
+          }
+          verify_tag() {
+            remote_commit=$(gh api "repos/$GH_REPO/git/ref/tags/$TAG" --jq 'select(.object.type == "commit") | .object.sha')
+            test "$remote_commit" = "$GITHUB_SHA"
+          }
+          check_qualification_time
+          if ! git rev-parse --verify --quiet "refs/tags/$TAG" >/dev/null; then
+            gh api --method POST "repos/$GH_REPO/git/refs" -f "ref=refs/tags/$TAG" -f "sha=$GITHUB_SHA" >/dev/null
           fi
+          verify_tag
           cd pg-project/dist
           sha256sum *.whl *.tar.gz > SHA256SUMS
-          if ! gh release view "$tag" >/dev/null 2>&1; then
-            gh release create "$tag" --verify-tag --draft --generate-notes
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --verify-tag --draft --generate-notes
           fi
-          if [[ "$(gh release view "$tag" --json isDraft --jq .isDraft)" = true ]]; then
-            gh release upload "$tag" *.whl *.tar.gz SHA256SUMS --clobber
-            gh release edit "$tag" --draft=false
-          else
-            mkdir existing
-            gh release download "$tag" --dir existing
-            cmp SHA256SUMS existing/SHA256SUMS
-            (cd existing && sha256sum --check SHA256SUMS)
+          draft=$(gh release view "$TAG" --json isDraft --jq .isDraft)
+          if [[ "$draft" = true ]]; then
+            gh release upload "$TAG" *.whl *.tar.gz SHA256SUMS --clobber
+          fi
+          remote_dir=$(mktemp -d "$RUNNER_TEMP/published-assets.XXXXXX")
+          printf '%s\n' *.whl *.tar.gz SHA256SUMS | sort > "$RUNNER_TEMP/expected-assets"
+          gh release view "$TAG" --json assets --jq '.assets[].name' | sort > "$RUNNER_TEMP/remote-assets"
+          cmp "$RUNNER_TEMP/expected-assets" "$RUNNER_TEMP/remote-assets"
+          gh release download "$TAG" --dir "$remote_dir"
+          cmp SHA256SUMS "$remote_dir/SHA256SUMS"
+          (cd "$remote_dir" && sha256sum --check SHA256SUMS)
+          if [[ "$draft" = true ]]; then
+            check_qualification_time
+            verify_tag
+            gh release edit "$TAG" --draft=false
           fi

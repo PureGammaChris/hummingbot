@@ -1,7 +1,7 @@
 PYTHON ?= python3
 IMAGE ?= pg-humming-amm:local
 
-.PHONY: test replay check wheel image container-check hummingbot-check
+.PHONY: test replay rehearse-gateway check wheel image container-check hummingbot-check
 
 test:
 	$(PYTHON) -m unittest discover -s tests -v
@@ -9,7 +9,10 @@ test:
 replay:
 	$(PYTHON) -m pgmm replay
 
-check: test replay
+rehearse-gateway:
+	$(PYTHON) integration/rehearse_gateway.py
+
+check: test replay rehearse-gateway
 
 wheel:
 	$(PYTHON) -m pip wheel --no-deps --wheel-dir dist .
