@@ -97,3 +97,77 @@ class StatementRecoveryTests(unittest.TestCase):
         from pgmm.ledger import Fill
         self.journal.record_fill("m1", Fill("A", "t2", "X-Y", "maker", "buy", D(1), D(100), D(99), D(0), 161))
         self.assertFalse(self.journal.authorize_start())
+
+    def test_failed_later_statement_invalidates_grant_and_older_cutoff(self):
+        recover(self.journal, self.statement, apply=True)
+        mismatch = copy.deepcopy(self.statement)
+        mismatch.update(reference="s3", cutoff_ms=190, fills=[], orders=[])
+        mismatch["accounts"][0]["open_client_ids"] = ["unknown-order"]
+        with self.assertRaisesRegex(ValueError, "open orders"):
+            recover(self.journal, mismatch, apply=True)
+        self.assertFalse(self.journal.authorize_start())
+        older = dict(self.statement, reference="s2", cutoff_ms=180, fills=[], orders=[])
+        with self.assertRaisesRegex(ValueError, "stale cutoff"):
+            recover(self.journal, older, apply=True)
+        self.assertEqual(self.journal.snapshot("X-Y", D(99)).cash, D("-99.01"))
+        current = dict(older, reference="s4", cutoff_ms=195)
+        recover(self.journal, current, apply=True)
+        self.assertTrue(self.journal.authorize_start())
+
+    def test_missing_terminal_proof_even_if_positions_and_cash_offset_exactly(self):
+        # Local cancels without fills are economically indistinguishable from two
+        # missed opposite executions at the same price on a zero-fee mock venue.
+        recover(self.journal, self.statement, apply=True)
+        self.assertTrue(self.journal.authorize_start())
+        for cid, side in [("m2", "sell"), ("m3", "buy")]:
+            self.journal.begin(cid, "A", "X-Y", "maker", side, D(1), D(100), 151)
+            self.journal.accept(cid, "ex-" + cid)
+            self.journal.finish(cid, "cancelled")
+        stmt = dict(self.statement, reference="s2", cutoff_ms=165, fills=[], orders=[])
+        with self.assertRaisesRegex(ValueError, "terminal record"):
+            recover(self.journal, stmt, apply=True)
+        self.assertFalse(self.journal.authorize_start())
+        stmt["orders"] = [
+            {"client_id": cid, "venue": "A", "subaccount": "a", "cum_qty": "0",
+             "status": "cancelled", "exchange_id": "ex-" + cid} for cid in ("m2", "m3")
+        ]
+        recover(self.journal, stmt, apply=True)
+        self.assertTrue(self.journal.authorize_start())
+
+    def test_terminal_summary_must_be_refreshed_on_late_receipt(self):
+        from pgmm.ledger import Fill
+        recover(self.journal, self.statement, apply=True)
+        self.journal.record_fill("m1", Fill("A", "t2", "X-Y", "maker", "buy", D(1), D(99), D(99), D(0), 155))
+        stmt = copy.deepcopy(self.statement)
+        stmt.update(reference="s2", cutoff_ms=165, fills=[], orders=[])
+        stmt["accounts"][0].update(base_delta="1.99", quote_cash_delta="-198.01")
+        with self.assertRaisesRegex(ValueError, "terminal record"):
+            recover(self.journal, stmt, apply=True)
+        stmt["orders"] = [dict(self.statement["orders"][0], status="filled", cum_qty="2")]
+        recover(self.journal, stmt, apply=True)
+        self.assertTrue(self.journal.authorize_start())
+
+    def test_future_cutoff_or_wrong_account_cannot_establish_new_watermark(self):
+        recover(self.journal, self.statement, apply=True)
+        wrong = copy.deepcopy(self.statement)
+        wrong["accounts"][0]["subaccount"] = "other"
+        wrong.update(reference="s2", cutoff_ms=1000)
+        with self.assertRaisesRegex(ValueError, "identity"):
+            recover(self.journal, wrong, apply=True)
+        future = dict(self.statement, reference="future", cutoff_ms=2**63-1)
+        with self.assertRaisesRegex(ValueError, "snapshot"):
+            recover(self.journal, future, apply=True)
+        recover(self.journal, dict(self.statement, reference="s3", cutoff_ms=160), apply=True)
+        self.assertTrue(self.journal.authorize_start())
+
+    def test_live_start_consumes_stale_and_future_grants(self):
+        recover(self.journal, self.statement, apply=True)
+        self.assertFalse(self.journal.authorize_start(now_ms=200, max_age_ms=49))
+        self.assertFalse(self.journal.authorize_start(now_ms=200, max_age_ms=50))
+        next_stmt = dict(self.statement, reference="s2", cutoff_ms=210, fills=[], orders=[])
+        recover(self.journal, next_stmt, apply=True)
+        self.assertFalse(self.journal.authorize_start(now_ms=209, max_age_ms=10))
+        self.assertFalse(self.journal.authorize_start(now_ms=210, max_age_ms=10))
+        recover(self.journal, dict(next_stmt, reference="s3", cutoff_ms=220), apply=True)
+        self.assertTrue(self.journal.authorize_start(now_ms=230, max_age_ms=10))
+        self.assertFalse(self.journal.authorize_start(now_ms=230, max_age_ms=10))

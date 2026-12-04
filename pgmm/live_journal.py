@@ -64,6 +64,12 @@ class LiveJournal:
                     reference TEXT PRIMARY KEY, sha256 TEXT NOT NULL, cutoff_ms INTEGER NOT NULL,
                     prior_reason TEXT NOT NULL, statement TEXT NOT NULL, applied_utc TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS live_order_confirmations (
+                    client_id TEXT PRIMARY KEY, statement_reference TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS live_recovery_cutoff (
+                    singleton INTEGER PRIMARY KEY CHECK (singleton=1), cutoff_ms INTEGER NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS live_start_grant (
                     singleton INTEGER PRIMARY KEY CHECK (singleton=1), statement_reference TEXT NOT NULL
                 );
@@ -95,16 +101,38 @@ class LiveJournal:
         """).fetchone()
         return bool(row[0])
 
-    def authorize_start(self) -> bool:
-        """Call once per enabled startup. Only a pristine journal or one verified statement can admit it."""
+    def authorize_start(self, *, now_ms: int | None = None, max_age_ms: int | None = None) -> bool:
+        """Consume a grant once. Live callers provide UTC milliseconds and their maximum snapshot age."""
+        if (now_ms is None) != (max_age_ms is None):
+            raise ValueError("supply both now_ms and max_age_ms")
+        if now_ms is not None:
+            _timestamp(now_ms)
+            if type(max_age_ms) is not int or max_age_ms <= 0:
+                raise ValueError("max_age_ms must be a positive integer")
         with self._ledger._writer():
-            if self.halt_reason() or self.active_orders():
+            if self.halt_reason() or self.active_orders() or self._unverified_orders():
                 return False
-            grant = self._db.execute("DELETE FROM live_start_grant WHERE singleton=1")
-            return grant.rowcount == 1 or not self._has_history()
+            grant = self._db.execute("""
+                SELECT r.cutoff_ms FROM live_start_grant AS g
+                JOIN live_recoveries AS r ON r.reference = g.statement_reference
+                WHERE g.singleton=1
+            """).fetchone()
+            self._invalidate_start_grant()
+            if grant is None:
+                return not self._has_history()
+            return now_ms is None or 0 <= now_ms - grant[0] <= max_age_ms
 
-    def _invalidate_start_grant(self) -> None:
+    def _unverified_orders(self) -> set[str]:
+        # Pre-migration history has no confirmations and is reconciled on its next start.
+        rows = self._db.execute("""
+            SELECT client_id FROM live_orders EXCEPT SELECT client_id FROM live_order_confirmations
+        """)
+        return {r[0] for r in rows}
+
+    def _invalidate_start_grant(self, changed_order: str | None = None) -> None:
         self._db.execute("DELETE FROM live_start_grant")
+        if changed_order is not None:
+            self._db.execute("DELETE FROM live_order_confirmations WHERE client_id=?", (changed_order,))
 
     def halt(self, reason: str) -> None:
         with self._ledger._writer():
@@ -160,7 +188,7 @@ class LiveJournal:
                 if prior != fields:
                     raise DuplicateEventError(f"conflicting order intent {client_id}")
                 return False
-            self._invalidate_start_grant()
+            self._invalidate_start_grant(client_id)
             self._db.execute("INSERT INTO live_orders VALUES (?, ?, ?, ?, ?, ?, ?, ?, '0', 'pending', NULL)", fields)
         return True
 
@@ -174,7 +202,7 @@ class LiveJournal:
                 raise ValueError("rejected order received an acknowledgement")
             status = "open" if order.status == "pending" else order.status
             if status != order.status or exchange_id != order.exchange_id:
-                self._invalidate_start_grant()
+                self._invalidate_start_grant(client_id)
             self._db.execute("UPDATE live_orders SET exchange_id=?,status=? WHERE client_id=?",
                              (exchange_id, status, client_id))
 
@@ -202,7 +230,7 @@ class LiveJournal:
                 raise ValueError("venue gross fills exceed the original order")
             if order.status == "rejected":
                 raise ValueError("execution received after definitive rejection")
-            self._invalidate_start_grant()
+            self._invalidate_start_grant(client_id)
             self._db.execute("INSERT INTO live_matches VALUES (?, ?, ?, ?, ?)", (*key, client_id, _text(gross)))
             status = "filled" if cumulative == order.quantity else order.status
             if status == "pending":
@@ -225,5 +253,5 @@ class LiveJournal:
                 raise ValueError("completion precedes all matching receipts")
             if status == "rejected" and order.filled_quantity:
                 raise ValueError("partially filled order cannot be rejected")
-            self._invalidate_start_grant()
+            self._invalidate_start_grant(client_id)
             self._db.execute("UPDATE live_orders SET status=? WHERE client_id=?", (status, client_id))

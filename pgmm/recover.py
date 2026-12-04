@@ -5,9 +5,10 @@ import hashlib
 import json
 import sqlite3
 import sys
+from time import time_ns
 from contextlib import closing
 from datetime import datetime, timezone
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 from pathlib import Path
 
 from .ledger import Fill, _label, _timestamp
@@ -33,30 +34,59 @@ def _rows(statement: dict, key: str) -> list:
 
 def recover(journal: LiveJournal, statement: dict, *, apply: bool = False) -> dict:
     """Replay and verify the complete statement atomically. Dry runs roll back all writes."""
+    # An attempted commitment supersedes any unused earlier permission. Commit
+    # the revocation first so validation failure or process death fails closed.
+    # LiveJournal owns the exclusive strategy lease throughout both transactions.
+    if apply:
+        with journal._ledger._writer():
+            journal._invalidate_start_grant()
+    if not isinstance(statement, dict):
+        raise ValueError("statement must be a JSON object")
     reference = _label(statement["reference"], "reference")
     _label(statement["source"], "source")
     symbol = _label(statement["symbol"], "symbol")
     cutoff = _timestamp(statement["cutoff_ms"])
-    if cutoff is None:
-        raise ValueError("cutoff_ms is required")
+    if cutoff is None or cutoff > time_ns() // 1_000_000:
+        raise ValueError("cutoff_ms must be a completed UTC snapshot")
     mark = _amount(statement, "mark")
     accounts = {}
-    expected_cash = {}
-    expected_base = {}
-    for row in _rows(statement, "accounts"):
+    account_rows = _rows(statement, "accounts")
+    for row in account_rows:
         role = row["role"]
         if role not in ("maker", "hedge") or role in accounts:
             raise ValueError("expected one maker and one hedge account")
         accounts[role] = (_label(row["venue"], "venue"), _label(row["subaccount"], "subaccount"))
-        if row["open_client_ids"] != []:
-            raise ValueError("both venue snapshots must confirm no open orders")
-        expected_base[role] = _amount(row, "base_delta")
-        expected_cash[role] = _amount(row, "quote_cash_delta")
     if set(accounts) != {"maker", "hedge"} or accounts["maker"][0] == accounts["hedge"][0]:
         raise ValueError("both dedicated venue accounts are required")
     canonical = json.dumps(statement, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
     digest = hashlib.sha256(canonical.encode()).hexdigest()
     db = journal._db
+
+    # Remember the latest submitted account snapshot even when it reveals a
+    # mismatch. A report from before that evidence cannot subsequently unlock.
+    last = db.execute("SELECT cutoff_ms,statement FROM live_recoveries ORDER BY cutoff_ms DESC LIMIT 1").fetchone()
+    if last:
+        previous = json.loads(last[1])
+        prior_accounts = {r["role"]: (r["venue"], r["subaccount"]) for r in previous["accounts"]}
+        if accounts != prior_accounts or previous["symbol"] != symbol:
+            raise ValueError("changed dedicated account identity or symbol")
+    for venue, pair, role in db.execute("SELECT DISTINCT venue,symbol,role FROM live_orders"):
+        if pair != symbol or accounts[role][0] != venue:
+            raise ValueError("statement scope differs from the journal")
+    with journal._ledger._writer():
+        latest = db.execute("SELECT cutoff_ms FROM live_recovery_cutoff WHERE singleton=1").fetchone()
+        if latest and cutoff < latest[0]:
+            raise ValueError("stale cutoff predates a more recent submitted statement")
+        if apply:
+            db.execute("INSERT OR REPLACE INTO live_recovery_cutoff VALUES (1, ?)", (cutoff,))
+
+    expected_cash = {}
+    expected_base = {}
+    for row in account_rows:
+        if row["open_client_ids"] != []:
+            raise ValueError("both venue snapshots must confirm no open orders")
+        expected_base[row["role"]] = _amount(row, "base_delta")
+        expected_cash[row["role"]] = _amount(row, "quote_cash_delta")
 
     class DryRun(Exception):
         pass
@@ -69,14 +99,11 @@ def recover(journal: LiveJournal, statement: dict, *, apply: bool = False) -> di
                 raise ValueError("journal is pristine; no prior trading session to reconcile")
             if db.execute("SELECT 1 FROM live_recoveries WHERE reference=?", (reference,)).fetchone():
                 raise ValueError("statement reference already applied")
-            last = db.execute("SELECT cutoff_ms,statement FROM live_recoveries ORDER BY cutoff_ms DESC LIMIT 1").fetchone()
-            if last:
-                previous_accounts = {r["role"]: (r["venue"], r["subaccount"]) for r in json.loads(last[1])["accounts"]}
-                if cutoff <= last[0] or accounts != previous_accounts:
-                    raise ValueError("stale cutoff or changed dedicated account identity")
-            for venue, pair, role, created in db.execute("SELECT DISTINCT venue,symbol,role,created_ms FROM live_orders"):
-                if pair != symbol or accounts[role][0] != venue or created > cutoff:
-                    raise ValueError("statement scope or cutoff differs from the journal")
+            if last and cutoff <= last[0]:
+                raise ValueError("stale cutoff does not advance the last confirmed statement")
+            latest_creation = db.execute("SELECT MAX(created_ms) FROM live_orders").fetchone()[0]
+            if latest_creation is not None and cutoff < latest_creation:
+                raise ValueError("statement precedes a known order")
             latest_fill = db.execute("SELECT MAX(timestamp_ms) FROM fills").fetchone()[0]
             if latest_fill is not None and latest_fill > cutoff:
                 raise ValueError("statement precedes an existing receipt")
@@ -121,8 +148,12 @@ def recover(journal: LiveJournal, statement: dict, *, apply: bool = False) -> di
                 elif row["status"] != "rejected" or order.exchange_id is not None:
                     raise ValueError("terminal record missing the exchange order ID")
                 journal.finish(order.client_id, row["status"])
-            if not (unresolved | touched).issubset(confirmed) or journal.active_orders():
-                raise ValueError("missing terminal record for an unresolved or recovered order")
+            if not (journal._unverified_orders() | unresolved | touched).issubset(confirmed) or journal.active_orders():
+                raise ValueError("missing independent terminal record for a new, changed or unresolved order")
+            db.executemany(
+                "INSERT OR REPLACE INTO live_order_confirmations VALUES (?, ?)",
+                ((client_id, reference) for client_id in confirmed),
+            )
 
             cash = {"maker": Decimal(0), "hedge": Decimal(0)}
             for role, side, quantity, price, fee in db.execute(
@@ -147,6 +178,15 @@ def recover(journal: LiveJournal, statement: dict, *, apply: bool = False) -> di
             "maker_cash": str(cash["maker"]), "hedge_cash": str(cash["hedge"])}
 
 
+def _unique_keys(pairs: list) -> dict:
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate statement field {key}")
+        result[key] = value
+    return result
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--db", type=Path, required=True, help="existing live strategy database")
@@ -156,12 +196,19 @@ def main(argv=None) -> int:
     try:
         if not args.db.is_file():
             raise ValueError("live journal path must exist")
-        statement = json.loads(args.statement.read_text())
+        raw = args.statement.read_text()
         with closing(LiveJournal(args.db)) as journal:
+            try:
+                statement = json.loads(raw, object_pairs_hook=_unique_keys)
+            except ValueError:
+                if args.apply:
+                    with journal._ledger._writer():
+                        journal._invalidate_start_grant()
+                raise
             result = recover(journal, statement, apply=args.apply)
         print(json.dumps(result))
         return 0
-    except (ValueError, TypeError, KeyError, RuntimeError, InvalidOperation, OSError, sqlite3.Error) as exc:
+    except (ValueError, TypeError, KeyError, RuntimeError, ArithmeticError, OSError, sqlite3.Error) as exc:
         print(json.dumps({"error": str(exc)}), file=sys.stderr)
         return 2
 
