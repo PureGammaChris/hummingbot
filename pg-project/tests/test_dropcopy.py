@@ -125,3 +125,63 @@ class DropCopyTest(unittest.TestCase):
         self.assertIn("missing_fix_orders", self.check()["errors"])
         self.journal = self.journal.with_name("wrong.sqlite3")
         self.assertIn("journal_scope_name_mismatch", self.check()["errors"])
+
+    def test_possdup_after_terminal_allows_resend_headers_but_preserves_economics(self):
+        original = self.rows[1] | {"34": "27", "52": "19700101-00:00:02.110", "369": "73",
+                                   "49": "UAT", "56": "DROP"}
+        self.rows[1] = original
+        duplicate = original | {"43": "Y", "52": "19700101-00:00:05.010", "122": original["52"],
+                                "369": "91", "93": "3", "89": "abc"}
+        self.rows.append(duplicate)
+        receipt = self.check(require_fees=True)
+        self.assertTrue(receipt["ok"], receipt)
+        self.assertEqual(receipt["counts"]["reported_fills"], 1)
+        self.assertEqual(receipt["counts"]["identical_replays"], 1)
+        for tag, replacement in (("56", "other"), ("12", "0.2"), ("479", "Y"), ("150", "G")):
+            with self.subTest(tag=tag):
+                self.rows[-1] = duplicate | {tag: replacement}
+                self.assertIn("conflicting_execution_report_replay", self.check()["errors"])
+
+    def test_explicit_limit_type_and_required_trade_fields(self):
+        for tag in ("17", "150", "31", "32", "1003"):
+            with self.subTest(tag=tag):
+                incomplete = {k: v for k, v in self.rows[1].items() if k != tag}
+                self.assertFalse(self.check([self.rows[0], incomplete, self.rows[2]])["ok"])
+        del self.rows[1]["40"]
+        del self.rows[2]["40"]
+        self.assertTrue(self.check()["ok"])
+        del self.rows[0]["40"]
+        self.assertIn("missing_limit_order_type", self.check()["errors"])
+        self.rows[1]["40"] = "1"
+        self.assertIn("unsupported_order_type_or_side", self.check()["errors"])
+
+    def test_exec_type_and_fee_denominations(self):
+        originals = list(self.rows)
+        for index, override, error in (
+            (1, {"150": "1"}, "unsupported_execution_lifecycle"),
+            (1, {"150": "F", "39": "4"}, "unsupported_execution_lifecycle"),
+            (1, {"15": "Z"}, "order_currency_mismatch"),
+            (1, {"479": "Z"}, "unsupported_fee_denomination_or_type"),
+            (2, {"12": "1", "13": "3", "479": "Y"}, "unsupported_non_trade_commission"),
+            (2, {"12": "1", "13": "3", "479": "Z"}, "unsupported_fee_denomination_or_type"),
+        ):
+            with self.subTest(override=override):
+                rows = list(originals)
+                rows[index] = rows[index] | override
+                self.assertIn(error, self.check(rows, require_fees=True)["errors"])
+        inconsistent = originals[0] | {"17": "new-after-fill", "14": "1", "151": "1"}
+        self.assertIn("new_status_after_trade", self.check([*originals[:2], inconsistent, originals[2]])["errors"])
+
+    def test_fix_scope_and_mixed_database_do_not_qualify(self):
+        for tag, value in (("1", "other-account"), ("207", "other-maker"), ("55", "X-Z")):
+            with self.subTest(tag=tag):
+                rows = [row | {tag: value} for row in self.rows]
+                self.assertIn("fix_scope_mismatch", self.check(rows)["errors"])
+        j = LiveJournal(self.journal)
+        try:
+            # Foreign ledger identity outside the window must still invalidate
+            # the dedicated-account backup used for the current qualification.
+            j.begin("foreign-order", "another-venue", "X-Y", "hedge", "buy", D(1), D(9), 4500)
+        finally:
+            j.close()
+        self.assertIn("journal_scope_mismatch", self.check()["errors"])

@@ -14,7 +14,9 @@ from pathlib import Path
 
 D = Decimal
 ZERO = D(0)
-TRANSPORT = {"9", "10", "34", "43", "52", "97", "122"}
+# Resending can change framing, send time, the last processed sequence and
+# the transport signature. Keep participant IDs and all business tags intact.
+TRANSPORT = {"9", "10", "34", "43", "52", "89", "93", "97", "122", "369", "370"}
 STATUSES = {"0": "open", "1": "open", "2": "filled", "4": "cancelled", "8": "rejected", "C": "cancelled"}
 
 
@@ -81,6 +83,14 @@ def extract(path, scope):
     with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
         db.execute("PRAGMA query_only=ON")
         db.execute("BEGIN")
+        # A dedicated strategy DB belongs to exactly one pair and two configured
+        # roles. A filename alone does not establish its contents' provenance.
+        allowed = {("maker", scope.maker, scope.symbol), ("hedge", scope.hedge, scope.symbol)}
+        observed = db.execute("""
+            SELECT DISTINCT role,venue,symbol FROM live_orders
+            UNION SELECT DISTINCT role,venue,symbol FROM fills
+        """)
+        require(all(tuple(row) in allowed for row in observed), "journal_scope_mismatch")
         selector = (scope.venue, scope.symbol, scope.start_ms, scope.end_ms)
         orders = db.execute("""
             SELECT client_id,exchange_id,side,quantity,price,filled_quantity,status,role,created_ms FROM live_orders
@@ -103,7 +113,7 @@ def extract(path, scope):
 
 def reconcile_fix(raw, scope, orders, fills, *, trade_id_tag, require_fees, counts, errors):
     seen = {}
-    order_reports, terminal, matched = set(), {}, set()
+    order_reports, verified_limit_orders, terminal, matched = set(), set(), {}, set()
     cumulative = Counter()
     base, quote = scope.symbol.split("-")
     for line in raw.splitlines():
@@ -139,7 +149,10 @@ def reconcile_fix(raw, scope, orders, fills, *, trade_id_tag, require_fees, coun
         qty, limit_price, cum, leaves = (number(tags[k]) for k in ("38","44","14","151"))
         require(qty > 0 and limit_price > 0 and ZERO <= cum <= qty and leaves >= ZERO, "invalid_order_amounts")
         side = {"1": "buy", "2": "sell"}.get(tags["54"])
-        require(side and tags.get("40","2") == "2", "unsupported_order_type_or_side")
+        require(side and ("40" not in tags or tags["40"] == "2"), "unsupported_order_type_or_side")
+        if "40" in tags:
+            verified_limit_orders.add(cid)
+        require("15" not in tags or tags["15"] == quote, "order_currency_mismatch")
         order = orders.get(cid)
         if order:
             _, exchange_id, db_side, db_qty, db_limit, _, _, _, _ = order
@@ -147,6 +160,17 @@ def reconcile_fix(raw, scope, orders, fills, *, trade_id_tag, require_fees, coun
                 errors["order_terms_mismatch"] += 1
             if exchange_id != tags["37"] and not (kind == "8" and exchange_id is None and tags["37"] == "NONE"):
                 errors["exchange_order_id_mismatch"] += 1
+
+        fee, base_fee = None, ZERO
+        if any(k in tags for k in ("12", "13", "479")):
+            require(tags.get("13") == "3" and tags.get("479") in (base, quote) and "12" in tags,
+                    "unsupported_fee_denomination_or_type")
+            commission = number(tags["12"])
+            if kind != "F":
+                require(commission == ZERO, "unsupported_non_trade_commission")
+            else:
+                base_fee = commission if tags["479"] == base else ZERO
+                fee = commission
 
         if kind == "F":
             require(all(tags.get(k) for k in (trade_id_tag, "31","32")), "required_execution_fields_missing")
@@ -159,13 +183,8 @@ def reconcile_fix(raw, scope, orders, fills, *, trade_id_tag, require_fees, coun
             cumulative[cid] += last
             require(status != "1" or cum < qty, "partial_status_at_full_quantity")
             counts["partial_fills" if status == "1" else "completing_fills"] += 1
-            fee, base_fee = None, ZERO
-            if any(k in tags for k in ("12","13","479")):
-                require(tags.get("13") == "3" and tags.get("479") in (base,quote) and "12" in tags,
-                        "unsupported_fee_denomination_or_type")
-                commission = number(tags["12"])
-                base_fee = commission if tags["479"] == base else ZERO
-                fee = commission * price if tags["479"] == base else commission
+            if base_fee != ZERO:
+                fee = base_fee * price
             if fee is None:
                 counts["fees_unreported"] += 1
                 if require_fees:
@@ -181,6 +200,8 @@ def reconcile_fix(raw, scope, orders, fills, *, trade_id_tag, require_fees, coun
                         errors["fee_or_net_quantity_mismatch"] += 1
         else:
             require(number(tags.get("32","0")) == ZERO, "non_trade_report_has_execution_quantity")
+            if kind == "0":
+                require(cum == ZERO, "new_status_after_trade")
             if kind == "8":
                 require(cum == ZERO, "rejected_after_fill")
         require(cum == cumulative[cid], "inconsistent_running_cumulative_quantity")
@@ -194,6 +215,7 @@ def reconcile_fix(raw, scope, orders, fills, *, trade_id_tag, require_fees, coun
         ("missing_fix_orders", orders.keys() - order_reports), ("unexpected_fix_orders", order_reports - orders.keys()),
         ("missing_fix_fills", fills.keys() - matched), ("unexpected_fix_fills", matched - fills.keys()),
         ("missing_terminal_reports", order_reports - terminal.keys()),
+        ("missing_limit_order_type", order_reports - verified_limit_orders),
     ):
         if discrepancy:
             errors[key] += len(discrepancy)
