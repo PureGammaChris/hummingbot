@@ -6,17 +6,23 @@
 
 在内网构建镜像，将经过审查的驱动包放到固定 Hummingbot 发行版的 `/home/hummingbot/hummingbot/connector/exchange/<name>/`。目录含 `__init__.py`、`<name>_utils.py` 和 `<name>_exchange.py`。Hummingbot 通过目录名和 utils 模块构造注册表，再按命名约定导入场所类。采用 `ExchangePyBase`，提供 `KEYS` 配置模型、`DEFAULT_FEES`、`EXAMPLE_PAIR`，并按场所封装认证器、行情跟踪器和私有用户流。将 FIX 引擎及其依赖固化在内网镜像。会话凭据、证书、持久化序号与重传日志由运行环境挂载。[Hummingbot 驱动发现](https://github.com/hummingbot/hummingbot/blob/3351adad0a09f6a57a202219d3e52fe794672421/hummingbot/client/settings.py)
 
-在仓库根目录执行离线检查。第一条命令在参考镜像内验证两个真实连接器对买卖两个方向构造的请求，并用示例市场元数据检查最小量、名义金额、tick 和 lot 的解析。HTTP 传输使用内存夹具。第二条命令用内网镜像验证私有类可发现及基础方法存在。镜像名称环境变量的值由部署清单提供。
+在仓库根目录执行离线检查。将 PG 核心目录挂载到镜像以便预检复用运行时的场所规则。第一条命令在参考镜像内验证两个真实连接器对买卖两个方向构造的请求，并用示例市场元数据检查最小量、名义金额、tick 和 lot 的解析。HTTP 传输使用内存夹具。第二条命令用内网镜像验证私有类可发现及基础方法存在。镜像名称环境变量的值由部署清单提供。
 
 ```sh
-docker run --rm --network none -v "$PWD/pg-project/ops:/pg-ops:ro" --entrypoint python \
+docker run --rm --network none -v "$PWD/pg-project/ops:/pg-ops:ro" -v "$PWD/pgmm:/home/hummingbot/pgmm:ro" \
+  -e PYTHONPATH=/home/hummingbot --entrypoint python \
   hummingbot/hummingbot@sha256:3d1944b0e92c339099c4306ab405e63975248d7e63fb031ac2445e3b09cf2142 \
   /pg-ops/connector_preflight.py --maker binance --hedge kucoin
-docker run --rm --network none -v "$PWD/pg-project/ops:/pg-ops:ro" --entrypoint python \
+docker run --rm --network none -v "$PWD/pg-project/ops:/pg-ops:ro" -v "$PWD/pgmm:/home/hummingbot/pgmm:ro" \
+  -e PYTHONPATH=/home/hummingbot --entrypoint python \
   "$PG_HB_IMAGE" /pg-ops/connector_preflight.py --discover-only "$PG_MAKER_CONNECTOR"
 ```
 
 每个私有场所需要在内网版本里添加独立的报单报文夹具、撤单及查单夹具，并对照实际 UAT 回执取得运营验收。默认完整预检对未审查的场所与角色组合返回失败。驱动声明支持的枚举及 `--discover-only` 输出仅说明类接口。真实撮合优先级、拒单语义、延迟回报与费用由场所回报验证。
+
+## UAT 与生产会话
+
+私有驱动实例通过 `pg_execution_environment` 返回 `uat` 或 `live`。该值应根据当前实际连接的 FIX 会话、账户和内网路由得出。内部部署分别提供 UAT 和生产凭据、网络出口策略以及数据卷。公开配置不会暴露具体路由信息。做市驱动声明 `pg_post_only_supported = True`；私有对冲驱动声明 `pg_bounded_limit_supported = True`，代表它可传送具有绝对执行价格边界的限价单。两类驱动均须实现下述两个认证查询。仅在 UAT 双方会话和网关回报确认这些语义后签署验收证据。
 
 ## 行情、报单与查询契约
 

@@ -2,6 +2,7 @@ script_file_name: pg_live_mm.py
 controllers_config: []
 # Reference connector profile. Set enabled only in the separately deployed account configuration.
 enabled: false
+execution_environment: live
 maker_connector: binance
 hedge_connector: kucoin
 trading_pair: ETH-USDT
@@ -27,3 +28,5 @@ hedge_timeout_seconds: 5
 ack_timeout_seconds: 20
 # Hard limit on total time continuously above hedge_dust_base, including stale-feed intervals.
 max_exposure_seconds: 60
+# Maximum age of the independent reconciliation cutoff at a resumed live start.
+resume_max_age_seconds: 300

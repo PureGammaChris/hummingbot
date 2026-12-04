@@ -16,9 +16,13 @@ def main():
     os.chdir(root)
     from scripts.pg_live_mm import PGLiveConfig
     cfg = PGLiveConfig.model_validate(yaml.safe_load((root / "conf/scripts" / config).read_text()))
+    expected = os.environ.get("PG_EXECUTION_ENVIRONMENT")
+    if expected is not None and expected != cfg.execution_environment:
+        sys.exit("Strategy configuration does not match the deployment environment.")
     if args.probe:
+        from pgmm.live_topology import state_directory
         stem = f"pg-{cfg.account_scope}-{cfg.maker_connector}-{cfg.hedge_connector}-{cfg.trading_pair}"
-        health = root / "data" / f"{stem}.health.json"
+        health = state_directory(root / "data", cfg.execution_environment) / f"{stem}.health.json"
         os.execv(sys.executable, [sys.executable, "-m", "pgmm.live_health", str(health)])
     if not cfg.enabled:
         sys.exit("Operator configuration is disabled. No worker started.")

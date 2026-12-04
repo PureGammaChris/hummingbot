@@ -1,6 +1,6 @@
 # Live worker health
 
-The health file is `data/pg-<account_scope>-<maker>-<hedge>-<PAIR>.health.json`. With the default account, venues and pair, set `PG_HEALTH_PATH=data/pg-pg-primary-binance-kucoin-ETH-USDT.health.json`. Use a read-only volume mount for a separate monitoring process. Set the timeout above the strategy clock interval and expected filesystem latency. The default timeout is 10 seconds.
+Live uses the data directory below. In UAT, the health file, stop marker and journal sit under `data/pg-uat/`. The health file is `data/pg-<account_scope>-<maker>-<hedge>-<PAIR>.health.json`. With the default account, venues and pair, set `PG_HEALTH_PATH=data/pg-pg-primary-binance-kucoin-ETH-USDT.health.json`. Use a read-only volume mount for a separate monitoring process. Set the timeout above the strategy clock interval and expected filesystem latency. The default timeout is 10 seconds.
 
 ```sh
 python -m pgmm.live_health "$PG_HEALTH_PATH" --max-age-ms 10000

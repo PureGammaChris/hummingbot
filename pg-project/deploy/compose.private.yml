@@ -8,6 +8,7 @@ services:
     entrypoint: ["python", "/pg-ops/start_worker.py"]
     environment:
       PYTHONPATH: /home/hummingbot
+      PG_EXECUTION_ENVIRONMENT: ${PG_EXECUTION_ENVIRONMENT:-uat}
     secrets:
       - hb_config_password
     volumes:

@@ -1,0 +1,10 @@
+# Copy to the private worker's conf/scripts/pg_live_mm.yml. Replace both example names
+# with UAT-only drivers registered in the private Hummingbot image.
+script_file_name: pg_live_mm.py
+controllers_config: []
+enabled: false
+execution_environment: uat
+maker_connector: internal_uat_maker
+hedge_connector: internal_uat_hedge
+trading_pair: ETH-USDT
+account_scope: pg-uat

@@ -12,6 +12,7 @@ from hummingbot.client.config.config_helpers import get_connector_class
 from hummingbot.client.settings import AllConnectorSettings, ConnectorType
 from hummingbot.connector.exchange_py_base import ExchangePyBase
 from hummingbot.core.data_type.common import OrderType, TradeType
+from pgmm.live_topology import validate_pair
 
 PAIR = "ETH-USDT"
 
@@ -87,11 +88,23 @@ async def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--maker", default="binance")
     parser.add_argument("--hedge", default="kucoin")
-    parser.add_argument("--discover-only", metavar="NAME", help="inspect driver class only")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--uat-pair", action="store_true", help="inspect both private UAT drivers without authenticating")
+    modes.add_argument("--discover-only", metavar="NAME", help="inspect driver class only")
     args = parser.parse_args()
     try:
         if args.discover_only:
             reports = [discover(args.discover_only)[1]]
+        elif args.uat_pair:
+            validate_pair("uat", args.maker, args.hedge)
+            reports = []
+            for role, name in (("maker", args.maker), ("hedge", args.hedge)):
+                cls, report = discover(name)
+                for hook in ("pg_confirm_cancel_quantity", "pg_confirm_no_open_orders"):
+                    require(callable(getattr(cls, hook, None)), f"{name}: missing private {hook}")
+                report.update(role=role, execution_environment="checked on authenticated driver at startup",
+                              transport="offline class discovery")
+                reports.append(report)
         else:
             reports = [await check("maker", args.maker), await check("hedge", args.hedge)]
     except (KeyError, ValueError) as exc:

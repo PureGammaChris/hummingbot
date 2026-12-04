@@ -1,19 +1,21 @@
 # 内网运行与版本放行
 
-公开部分只包含原生 Hummingbot 策略、回放、监控和验收工具。内网部分包含场所连接器、FIX 字典、证书、会话号、账户、原始订单及回报。参考做市腿使用 Binance 现货，外部对冲腿使用 KuCoin 现货。私有做市腿通过 Hummingbot 原生连接器接入。报价币和基础资产在两腿须一致。
+公开部分只包含原生 Hummingbot 策略、回放、监控和验收工具。内网部分包含场所连接器、FIX 字典、证书、会话号、账户、原始订单及回报。参考做市腿使用 Binance 现货，外部对冲腿使用 KuCoin 现货。两条腿均可使用通过内部审查的现货连接器。报价币和基础资产在两腿须一致。
 
 ## UAT 部署
 
-1. 从被测 Git 提交检出完整源码。在 Hummingbot v2.18.0 的固定运行时中安装私有做市连接器及其 FIX 引擎，以公司镜像仓库的 **digest** 标识最终镜像。确认场所标识、原生 post-only 行为、唯一订单标识、执行回报以及撤单最终累计量的查询均可用。[私有连接器契约](private-connector.md)
-2. 由内网部署系统设置绝对路径 `PG_PRIVATE_ROOT`，为同一个专用子账户和交易对只分配一个活动实例及一个持久化数据卷。准备其中的 `conf/`、`data/`、`logs/`、`certs/`。在 Hummingbot 客户端初始化私有配置及两个连接器的加密凭据。把配置密码文件交给部署系统，通过 `PG_HB_PASSWORD_FILE` 指定路径。挂载的 `conf/scripts/pg_live_mm.yml` 从仓库样例复制。修改连接器、交易对、费用、资金、敞口、亏损和时间限额；UAT 操作员在账户和通路确认后启用该配置。
-3. 设置 `PG_HB_IMAGE` 为已检查的私有镜像摘要，配置内网 DNS、VPN、场所 IP 白名单和必要的出口规则。把交易对所属的私有做市驱动注册名设置为 `PG_MAKER_CONNECTOR`。标准 Compose 使用 bridge 网络，无对外监听端口。网络接入由内网平台提供。运行以下命令，前两步只解析部署或检查已安装连接器，最后一步会以真实连接器协议启动订单流。UAT 必须使用场所确认的 UAT 会话、账户与端点。
+1. 从被测 Git 提交检出完整源码。在 Hummingbot v2.18.0 的固定运行时中安装两条 UAT 腿的内部连接器及所需 FIX 引擎，以公司镜像仓库的 **digest** 标识最终镜像。确认场所标识、原生 post-only 行为、唯一订单标识、执行回报以及撤单最终累计量的查询均可用。[私有连接器契约](private-connector.md)
+2. 由内网部署系统设置绝对路径 `PG_PRIVATE_ROOT`，为同一个专用子账户和交易对只分配一个活动实例及一个持久化数据卷。准备其中的 `conf/`、`data/`、`logs/`、`certs/`。在 Hummingbot 客户端初始化私有配置及两个连接器的加密凭据。把配置密码文件交给部署系统，通过 `PG_HB_PASSWORD_FILE` 指定路径。挂载的 `conf/scripts/pg_live_mm.yml` 在 UAT 使用 [双场所 UAT 样例](../examples/private-uat.yml)。Compose 的 `PG_EXECUTION_ENVIRONMENT` 默认值为 `uat`。部署环境、策略配置和双腿驱动的实际会话环境必须一致。修改连接器、交易对、费用、资金、敞口、亏损和时间限额；UAT 操作员在账户和通路确认后启用该配置。
+3. 设置 `PG_HB_IMAGE` 为已检查的私有镜像摘要，配置内网 DNS、VPN、场所 IP 白名单和必要的出口规则。将真实的 UAT 驱动注册名分别设置为 `PG_MAKER_CONNECTOR` 和 `PG_HEDGE_CONNECTOR`。标准 Compose 使用 bridge 网络，无对外监听端口。网络接入由内网平台提供。运行以下命令，前两步只解析部署或检查已安装连接器，最后一步会以真实连接器协议启动订单流。UAT 必须使用场所确认的 UAT 会话、账户与端点。
 
 ```sh
 docker compose -f pg-project/deploy/compose.private.yml config --quiet
-docker compose -f pg-project/deploy/compose.private.yml run --rm --no-deps --entrypoint python worker /pg-ops/connector_preflight.py --discover-only "$PG_MAKER_CONNECTOR"
+docker compose -f pg-project/deploy/compose.private.yml run --rm --no-deps --entrypoint python worker /pg-ops/connector_preflight.py --uat-pair --maker "$PG_MAKER_CONNECTOR" --hedge "$PG_HEDGE_CONNECTOR"
 docker compose -f pg-project/deploy/compose.private.yml up -d worker
 docker compose -f pg-project/deploy/compose.private.yml ps
 ```
+
+UAT 运行时把日志账本、心跳和排空标记放在数据卷的 `pg-uat/` 子目录；实盘沿用原有数据路径。对 UAT 的网络出口只放行测试会话目的地，凭据只在该环境有效。经授权进行小额实盘 canary 时，给独立部署设置 `PG_EXECUTION_ENVIRONMENT=live` 并提供相符的 `execution_environment: live` 配置、专用账户和数据卷。
 
 首次启动使用有明确期初资金、没有外部未结委托的专用现货子账户。策略净敞口和损益从该基线计算；期初现货库存的市值不自动作为新增做市收益。禁止日常通过更换作用域或删除账本恢复下单。
 
@@ -50,4 +52,4 @@ python pg-project/ops/verify_qualification.py --commit "$(git rev-parse HEAD)" \
   --evidence evidence.json --signature evidence.sig --public-key qualification-public.pem
 ```
 
-GitHub 管理员需配置受保护环境 `pg-commercial-qualification` 的批准人、main 分支限制、签名机构公钥变量 `PG_QUALIFICATION_PUBLIC_KEY_B64` 和两份环境密文 `PG_QUALIFICATION_EVIDENCE_B64`、`PG_QUALIFICATION_SIGNATURE_B64`。三者都是对应文件原始字节的 Base64。签名私钥不进入 GitHub。CI 验证不等价于审计原始交易证据；签发方需要独立核查。只有指定提交完成以上步骤且人工触发发布流程后才创建 PG 的版本、标签与分发包。
+GitHub 管理员需配置受保护环境 `pg-commercial-qualification` 的批准人、main 分支限制、签名机构公钥变量 `PG_QUALIFICATION_PUBLIC_KEY_B64` 和两份环境密文 `PG_QUALIFICATION_EVIDENCE_B64`、`PG_QUALIFICATION_SIGNATURE_B64`。三者都是对应文件原始字节的 Base64。环境中的部署标识还须与已签报告匹配，变量名称及审查规则见[交付手册](operations.md)。签名私钥不进入 GitHub。CI 验证不等价于审计原始交易证据；签发方需要独立核查。只有指定提交完成以上步骤且人工触发发布流程后才创建 PG 的版本、标签与分发包。
