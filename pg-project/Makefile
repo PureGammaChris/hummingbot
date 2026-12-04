@@ -22,6 +22,6 @@ container-check: image
 
 hummingbot-check:
 	docker run --rm --network none -v "$(abspath ..):/repo:ro" \
-		-e PYTHONPATH=/home/hummingbot:/repo --entrypoint python \
+		-e PYTHONPATH=/home/hummingbot:/repo --entrypoint /bin/sh \
 		hummingbot/hummingbot@sha256:3d1944b0e92c339099c4306ab405e63975248d7e63fb031ac2445e3b09cf2142 \
-		/repo/pg-project/integration/hummingbot_smoke.py
+		/repo/pg-project/integration/check_adapters.sh

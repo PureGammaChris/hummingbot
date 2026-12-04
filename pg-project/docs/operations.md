@@ -11,7 +11,7 @@ make container-check
 make hummingbot-check
 ```
 
-`make check` 执行单元测试和默认模拟回放。`make wheel` 将可安装的 Python 包写到 `dist/`，首次构建需下载 setuptools。`make container-check` 构建固定基础镜像摘要的 Linux 容器，以 UID 10001 在禁用网络的环境运行同一回放。容器以程序的退出码结束，适合一次性验收或调度任务。直接运行 `python -m pgmm replay --help` 可查当前参数。`make hummingbot-check` 使用固定摘要的 Hummingbot 镜像运行 paper exchange 集成验收，首次运行需拉取镜像。Hummingbot 适配器的安装和运行见 [Hummingbot 接入说明](hummingbot.md)。
+`make check` 执行单元测试和默认模拟回放。`make wheel` 将可安装的 Python 包写到 `dist/`，首次构建需下载 setuptools。`make container-check` 构建固定基础镜像摘要的 Linux 容器，以 UID 10001 在禁用网络的环境运行同一回放。容器以程序的退出码结束，适合一次性验收或调度任务。直接运行 `python -m pgmm replay --help` 可查当前参数。`make hummingbot-check` 使用固定摘要的 Hummingbot 镜像顺序运行模拟连接器、实盘适配器的离线请求与回报测试、连接器预检的正常与拒绝路径，首次运行需拉取镜像。Hummingbot 适配器的安装和运行见 [Hummingbot 接入说明](hummingbot.md)。
 
 ## 从策略改动到提交
 
@@ -19,7 +19,7 @@ make hummingbot-check
 2. 对受影响的行情、报价、执行、对冲或账本边界增加回归案例。含手续费的成交需要同时验收风险头寸和损益归因。
 3. 本地执行 `make check`。按职责拆分提交，标题使用 `feat(quotes): adjust inventory skew` 或 `fix(ledger): reconcile replayed fills` 等形式。避免把密钥、客户数据、真实交易文件写入仓库。
 4. 发起 PR，在模板中附验收输入、结果和回退条件。Actions 检查 PR 标题、三个 Python 版本、已安装 wheel 的回放、禁用网络的容器回放和 Hummingbot 模拟交易所集成。建议使用 squash merge，把通过校验的 PR 标题作为合并提交标题。
-5. 仓库管理员可在 main 的规则集中将 `Test (Python 3.11)`、`Test (Python 3.12)`、`Test (Python 3.13)`、`Package and replay`、`Hummingbot paper adapter`、`PR title` 设为必需状态，并为发布标签配置写入权限。规则集和合并策略由 GitHub 仓库设置控制。
+5. 仓库管理员可在 main 的规则集中将 `Test (Python 3.11)`、`Test (Python 3.12)`、`Test (Python 3.13)`、`Package and replay`、`Hummingbot adapter checks`、`PR title` 设为必需状态，并为发布标签配置写入权限。规则集和合并策略由 GitHub 仓库设置控制。
 
 ## 标签与回退
 
