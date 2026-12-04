@@ -76,7 +76,10 @@ async def confirm_clear_open_orders(venue, pair: str) -> None:
         return
     symbol = await venue.exchange_symbol_associated_to_pair(trading_pair=pair)
     if venue.name == "binance":
-        result = await venue._api_get(path_url="/openOrders", params={"symbol": symbol}, is_auth_required=True)
+        # v2.18 has no /openOrders bucket. The /account bucket conservatively
+        # charges weight 20 to the shared request pool for this one-symbol read.
+        result = await venue._api_get(path_url="/openOrders", params={"symbol": symbol},
+                                      limit_id="/account", is_auth_required=True)
         if not isinstance(result, list) or result:
             raise ValueError("Binance open-order query did not prove an empty list")
         return

@@ -47,7 +47,8 @@ class TerminalTests(unittest.IsolatedAsyncioTestCase):
     async def test_native_startup_checks_reject_unmanaged_and_ambiguous(self):
         venue = self.venue("binance", "ETHUSDT", [])
         await confirm_clear_open_orders(venue, "ETH-USDT")
-        venue._api_get.assert_awaited_once_with(path_url="/openOrders", params={"symbol": "ETHUSDT"}, is_auth_required=True)
+        venue._api_get.assert_awaited_once_with(path_url="/openOrders", params={"symbol": "ETHUSDT"},
+                                                limit_id="/account", is_auth_required=True)
         for response in ([{"id": 77}], {}, None):
             venue._api_get.return_value = response
             with self.assertRaises(ValueError):
