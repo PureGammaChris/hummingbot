@@ -1,6 +1,7 @@
 """Two-venue spot maker with durable order identity on Hummingbot v2.18.0."""
 
 import asyncio
+import time
 from dataclasses import replace
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 from itertools import islice
@@ -22,6 +23,7 @@ from pgmm.live_health import LiveHealth
 from pgmm.live_terminal import confirm_clear_open_orders, confirmed_cancel_quantity
 from pgmm.live_hedge import plan_child
 from pgmm.live_journal import LiveJournal
+from pgmm.live_topology import state_directory, validate_pair, validate_session
 from pgmm.quotes import BookSnapshot, QuoteConfig, make_quotes
 from pgmm.volatility import RollingVolatility
 
@@ -34,7 +36,8 @@ class PGLiveConfig(StrategyV2ConfigBase):
     script_file_name: Literal["pg_live_mm.py"] = "pg_live_mm.py"
     enabled: bool = False
     maker_connector: str = Field(default="binance", pattern=r"^[a-z][a-z0-9_]*$")
-    hedge_connector: Literal["kucoin"] = "kucoin"
+    hedge_connector: str = Field(default="kucoin", pattern=r"^[a-z][a-z0-9_]*$")
+    execution_environment: Literal["uat", "live"] = "live"
     trading_pair: str = Field(default="ETH-USDT", pattern=r"^[A-Z0-9]+-[A-Z0-9]+$")
     account_scope: str = Field(default="pg-primary", pattern=r"^[a-z0-9-]{1,40}$")
     maker_target_base: Decimal = Field(default=D("1"), ge=0)
@@ -53,6 +56,7 @@ class PGLiveConfig(StrategyV2ConfigBase):
     quote_refresh_seconds: int = Field(default=10, ge=1)
     hedge_timeout_seconds: int = Field(default=5, ge=1)
     max_exposure_seconds: int = Field(default=60, ge=1)
+    resume_max_age_seconds: int = Field(default=300, ge=1)
     ack_timeout_seconds: int = Field(default=20, ge=1)
     quote_model: QuoteConfig = Field(default_factory=QuoteConfig)
 
@@ -65,10 +69,7 @@ class PGLiveConfig(StrategyV2ConfigBase):
 
     @model_validator(mode="after")
     def validate_limits(self):
-        if self.maker_connector == self.hedge_connector:
-            raise ValueError("maker and hedge accounts must be on different venues")
-        if self.maker_connector.endswith(("_paper_trade", "_perpetual")):
-            raise ValueError("maker must be an installed native spot connector")
+        validate_pair(self.execution_environment, self.maker_connector, self.hedge_connector)
         if self.hedge_dust_base >= self.max_net_base or self.quote_amount > self.max_net_base:
             raise ValueError("inventory limits must accommodate a quote and exceed hedge dust")
         return self
@@ -89,23 +90,21 @@ class PGLiveMM(StrategyV2Base):
             if (not isinstance(venue, ExchangePyBase) or venue.name != name
                     or required not in venue.supported_order_types()):
                 raise ValueError(f"{name} requires a native spot connector supporting {required.name}")
-        maker = connectors[config.maker_connector]
-        if maker.name != "binance" and (
-            getattr(maker, "pg_post_only_supported", False) is not True or
-            not callable(getattr(maker, "pg_confirm_cancel_quantity", None)) or
-            not callable(getattr(maker, "pg_confirm_no_open_orders", None))
-        ):
-            raise ValueError("private maker requires reviewed post-only and terminal reconciliation implementations")
+            role = "maker" if name == config.maker_connector else "hedge"
+            validate_session(venue, config.execution_environment, role)
         self._pair = config.trading_pair
         self._base, self._quote = split_hb_trading_pair(self._pair)
         self._maker, self._hedge = config.maker_connector, config.hedge_connector
-        self._dir = Path(data_path())
+        self._dir = state_directory(Path(data_path()), config.execution_environment)
+        self._dir.mkdir(exist_ok=True)
         stem = f"pg-{config.account_scope}-{self._maker}-{self._hedge}-{self._pair}"
         self._db_path = self._dir / f"{stem}.sqlite3"
         self._journal = LiveJournal(self._db_path)
         self._health = LiveHealth(self._dir / f"{stem}.health.json")
         self._fresh = set()
         self._terminal_tasks = {}
+        self._fill_notifications = {}
+        self._unconfirmed_hedges = set()
         self._startup_task = None
         self._startup_clear = False
         self._volatility = RollingVolatility(config.volatility_window_seconds * 1000)
@@ -128,6 +127,7 @@ class PGLiveMM(StrategyV2Base):
 
     def _halt(self, reason):
         if not self._fault:
+            reason = str(reason).strip() or "unknown trading fault"
             self._fault = reason
             self.logger().error("PG trading halted: %s", reason)
             try:
@@ -188,8 +188,31 @@ class PGLiveMM(StrategyV2Base):
             raise RuntimeError("client order ID collision")
         self._owned_ids.add(cid)
         self.start_tracking_limit_order(self._market_trading_pair_tuple(name, self._pair), cid, buy, price, quantity)
-        safe_ensure_future(venue._create_order(trade_type=trade, order_id=cid, trading_pair=self._pair,
-                                              amount=quantity, order_type=kind, price=price))
+        safe_ensure_future(self._send_intent(venue, cid, role, side, trade, kind, quantity, price))
+
+    async def _send_intent(self, venue, cid, role, side, trade, kind, quantity, price):
+        # Another execution can arrive after we reserve the ID but before the
+        # connector coroutine is dispatched. Reject an unsent obsolete intent locally.
+        try:
+            active = self._journal.active_orders(self._pair)
+            blocked = (self._stopping or not self.config.enabled or self._fault or self._journal.halt_reason()
+                       or (self._dir / "STOP_PG_LIVE").exists())
+            if role == "hedge":
+                allowed = self._hedgeable(self._net, active)
+                blocked = blocked or self._unconfirmed_hedges or not self._reduces_exposure(side, quantity, allowed)
+            else:
+                blocked = (blocked or self._health.drain_requested or self._terminal_tasks or self._cancelled_at
+                           or abs(self._net) > self.config.hedge_dust_base)
+            if blocked:
+                self._journal.abandon_unsent(cid)
+                self.stop_tracking_limit_order(self._market_trading_pair_tuple(venue.name, self._pair), cid)
+                self._owned_ids.discard(cid)
+                return
+            self._journal.claim_send(cid)
+            await venue._create_order(trade_type=trade, order_id=cid, trading_pair=self._pair,
+                                      amount=quantity, order_type=kind, price=price)
+        except Exception as error:
+            self._halt(f"ambiguous connector failure {venue.name} {cid}: {error}")
 
     def _maker_targets(self, book, external, net, now_ms):
         cfg = self.config
@@ -223,6 +246,8 @@ class PGLiveMM(StrategyV2Base):
         return targets
 
     def _cancel(self, order, now_ms):
+        if order.client_id in self._terminal_tasks:
+            return  # The authenticated terminal check owns its own bounded receipt deadline.
         if order.client_id in self._cancelled_at:
             if now_ms - self._cancelled_at[order.client_id] >= self.config.ack_timeout_seconds * 1000:
                 self._halt(f"cancel acknowledgement overdue: {order.client_id}")
@@ -236,7 +261,13 @@ class PGLiveMM(StrategyV2Base):
             await asyncio.wait_for(asyncio.gather(*(
                 confirm_clear_open_orders(venue, self._pair) for venue in self.connectors.values()
             )), timeout=self.config.ack_timeout_seconds)
-            if not self._journal.authorize_start():
+            if not all(venue.ready for venue in self.connectors.values()):
+                raise ValueError("connector readiness changed during startup reconciliation")
+            if self._stopping:
+                return
+            if not self._journal.authorize_start(
+                now_ms=time.time_ns() // 1_000_000, max_age_ms=self.config.resume_max_age_seconds * 1000
+            ):
                 raise ValueError("prior order history requires a verified statement and one-time resume authorization")
             self._startup_clear = True
         except Exception as error:
@@ -248,6 +279,31 @@ class PGLiveMM(StrategyV2Base):
             self._exposure_since = None
         elif self._exposure_since is None:
             self._exposure_since = now_ms
+
+    def _hedgeable(self, net, active):
+        """Confirmed exposure that remains if every offsetting maker order fills.
+
+        Orders awaiting cancellation still reserve their unfilled gross base.
+        Allow for a base-denominated fee or rebate up to the configured buffers.
+        """
+        cfg = self.config
+        if net is None or abs(net) <= cfg.hedge_dust_base:
+            return D(0)
+        reducing_side = "sell" if net > 0 else "buy"
+        pending = sum((o.remaining for o in active if o.role == "maker" and o.side == reducing_side), D(0))
+        residual = abs(net) - pending
+        if residual <= cfg.hedge_dust_base:
+            return D(0)
+        # Both a base fee on a sale and a base rebate on a purchase can
+        # increase its base impact. Never hedge more than the gross residual
+        # or permit a fee-induced reversal larger than the allowed dust.
+        fee_room = residual + cfg.hedge_dust_base - pending * cfg.maker_fee_bps / BPS
+        capped = max(D(0), min(residual, fee_room / (1 + cfg.hedge_fee_bps / BPS)))
+        return capped if net > 0 else -capped
+
+    @staticmethod
+    def _reduces_exposure(side, remaining, allowed):
+        return (allowed > 0 and side == "sell" or allowed < 0 and side == "buy") and remaining <= abs(allowed)
 
     def _run(self, now_ms):
         cfg = self.config
@@ -292,12 +348,14 @@ class PGLiveMM(StrategyV2Base):
             return
         children = [o for o in active if o.role == "hedge"]
         need_hedge = abs(state.net_position) > cfg.hedge_dust_base
-        if children or need_hedge:
+        if children or need_hedge or self._unconfirmed_hedges:
+            allowed = self._hedgeable(state.net_position, active)
             for order in active:
-                if order.role == "maker" or now_ms - order.created_ms >= cfg.hedge_timeout_seconds * 1000:
+                if (order.role == "maker" or not self._reduces_exposure(order.side, order.remaining, allowed)
+                        or now_ms - order.created_ms >= cfg.hedge_timeout_seconds * 1000):
                     self._cancel(order, now_ms)
-            if not children and need_hedge:
-                child = self._plan_hedge(state.net_position, hedge)
+            if not children and not self._unconfirmed_hedges and allowed:
+                child = self._plan_hedge(allowed, hedge)
                 if child:
                     self._submit("hedge", child.side, child.quantity, child.limit_price, now_ms)
             return
@@ -311,6 +369,8 @@ class PGLiveMM(StrategyV2Base):
                     (order.price > proposal[1] if order.side == "buy" else order.price < proposal[1]) or
                     (expired and order.price != proposal[1])):
                 self._cancel(order, now_ms)
+        if self._terminal_tasks or self._cancelled_at:
+            return
         for side, (amount, price) in targets.items():
             self._submit("maker", side, amount, price, now_ms)
 
@@ -363,31 +423,52 @@ class PGLiveMM(StrategyV2Base):
         self._event(event, self._schedule_cancel_check)
 
     def _schedule_cancel_check(self, event, order):
-        if order.status in ("filled", "cancelled") or order.client_id in self._terminal_tasks:
+        if order.status == "cancelled" or order.client_id in self._terminal_tasks:
             return
+        if order.role == "hedge":
+            self._unconfirmed_hedges.add(order.client_id)
         task = safe_ensure_future(self._verify_cancel(order))
         self._terminal_tasks[order.client_id] = task
 
     async def _verify_cancel(self, order):
         try:
-            cumulative = await asyncio.wait_for(
-                confirmed_cancel_quantity(self.connectors[order.venue], order),
-                timeout=self.config.ack_timeout_seconds)
-            latest = self._journal.get_order(order.client_id)
-            if cumulative != latest.filled_quantity:
-                raise ValueError("venue cumulative fill amount disagrees with journal")
-            self._journal.finish(order.client_id, "filled" if cumulative == latest.quantity else "cancelled")
+            async with asyncio.timeout(self.config.ack_timeout_seconds):
+                cumulative = await confirmed_cancel_quantity(self.connectors[order.venue], order)
+                arrived = asyncio.Event()
+                self._fill_notifications[order.client_id] = arrived
+                while True:
+                    latest = self._journal.get_order(order.client_id)
+                    if latest.filled_quantity > cumulative:
+                        raise ValueError("journaled executions exceed authenticated terminal quantity")
+                    if latest.filled_quantity == cumulative:
+                        break
+                    # Venue REST can lead the fill stream. Keep the intent and
+                    # its reservation until actual fills arrive, or latch a timeout.
+                    await arrived.wait()
+                    arrived.clear()
+                self._journal.finish(order.client_id, "filled" if cumulative == latest.quantity else "cancelled")
             self._cancelled_at.pop(order.client_id, None)
             self._owned_ids.discard(order.client_id)
+        except TimeoutError:
+            self._halt(f"reconcile cancellation {order.client_id}: terminal proof or fill receipts timed out")
         except Exception as error:
             self._halt(f"reconcile cancellation {order.client_id}: {error}")
         finally:
             self._terminal_tasks.pop(order.client_id, None)
+            self._fill_notifications.pop(order.client_id, None)
+            self._unconfirmed_hedges.discard(order.client_id)
 
     did_expire_order = did_cancel_order
 
+    def _confirm_completion(self, event, order):
+        if event.base_asset != self._base or event.quote_asset != self._quote or event.base_asset_amount != order.quantity:
+            raise ValueError("completion quantity or assets disagree with submitted order")
+        if event.exchange_order_id is not None:
+            self._journal.accept(order.client_id, str(event.exchange_order_id))
+        self._journal.finish(order.client_id, "filled")
+
     def did_complete_buy_order(self, event):
-        self._event(event, lambda e, o: self._journal.finish(o.client_id, "filled"))
+        self._event(event, self._confirm_completion)
         self._cancelled_at.pop(event.order_id, None)
         if not self._fault:
             self._owned_ids.discard(event.order_id)
@@ -437,7 +518,18 @@ class PGLiveMM(StrategyV2Base):
                        event.price.normalize(), mid.normalize(), (fees[self._quote] + base_fee*event.price).normalize(),
                        int(event.timestamp * 1000))
         if self._journal.record_fill(order.client_id, receipt, gross_quantity=event.amount):
-            self._observe_exposure(self._journal.snapshot(self._pair, mid).net_position, int(self.current_timestamp * 1000))
+            now_ms = int(self.current_timestamp * 1000)
+            self._observe_exposure(self._journal.snapshot(self._pair, mid).net_position, now_ms)
+            arrived = self._fill_notifications.get(order.client_id)
+            if arrived:
+                arrived.set()
+            # The fill may have shrunk or flipped the hedge requirement while
+            # a child was working. Request cancellation immediately on receipt.
+            active = self._journal.active_orders(self._pair)
+            allowed = self._hedgeable(self._net, active)
+            for child in active:
+                if child.role == "hedge" and not self._reduces_exposure(child.side, child.remaining, allowed):
+                    self._cancel(child, now_ms)
             if order.status == "cancelled":
                 self._halt(f"reconcile new execution after confirmed terminal cutoff: {order.client_id}")
 
@@ -457,7 +549,7 @@ class PGLiveMM(StrategyV2Base):
             if self._startup_task is not None:
                 self._startup_task.cancel()
                 await asyncio.gather(self._startup_task, return_exceptions=True)
-            if self._terminal_tasks:
+            while self._terminal_tasks:
                 await asyncio.gather(*tuple(self._terminal_tasks.values()), return_exceptions=True)
             self._closed = True
             try:

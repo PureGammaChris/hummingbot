@@ -142,11 +142,11 @@ def tick(strategy, timestamp, *, update_books=False):
     strategy.on_tick()
 
 
-async def complete(venue, client_id, timestamp):
+async def complete(venue, client_id, timestamp, trade_id="execution-1"):
     """Deliver a full execution through Hummingbot's order tracker, including a repeat."""
     order = venue.in_flight_orders[client_id]
     update = TradeUpdate(
-        trade_id="execution-1", client_order_id=client_id, exchange_order_id=order.exchange_order_id,
+        trade_id=trade_id, client_order_id=client_id, exchange_order_id=order.exchange_order_id,
         trading_pair=PAIR, fill_timestamp=timestamp, fill_price=order.price, fill_base_amount=order.amount,
         fill_quote_amount=order.price * order.amount, fee=AddedToCostTradeFee(),
     )
@@ -216,6 +216,8 @@ async def scenario(adapter, settings, side, *, reject=False, unmanaged_venue=Non
         tick(strategy, 103)
         tick(strategy, 103)
         await settle()
+        tick(strategy, 103)  # Re-evaluate after the opposite maker's cancellation is verified.
+        await settle()
         assert len(wire.hedge) == 1, (strategy._fault, wire.unexpected)
         child = wire.hedge[0]
         assert child["symbol"] == PAIR and child["type"] == "limit" and not child.get("postOnly")
@@ -239,12 +241,17 @@ async def scenario(adapter, settings, side, *, reject=False, unmanaged_venue=Non
             assert not strategy._journal.active_orders(), strategy._journal.active_orders()
 
 
-async def main():
+def load_strategy():
     root = Path(__file__).resolve().parents[2]
     spec = spec_from_file_location("pg_live_mm", root / "scripts/pg_live_mm.py")
     adapter = module_from_spec(spec)
     spec.loader.exec_module(adapter)
     settings = yaml.safe_load((root / "conf/scripts/pg_live_mm.yml").read_text())
+    return adapter, settings
+
+
+async def main():
+    adapter, settings = load_strategy()
     try:
         await scenario(adapter, settings, "SELL")
         await scenario(adapter, settings, "BUY")
