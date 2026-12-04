@@ -10,6 +10,7 @@ from pathlib import Path
 
 # Detailed exceptions, exchange payloads and venue order IDs stay in the journal.
 _HALT_CATEGORIES = {
+    "account audit": "account_audit",
     "operator stop": "operator_stop",
     "marked strategy loss": "loss_limit",
     "unresolved order": "startup_reconciliation",
@@ -32,13 +33,20 @@ def _category(reason):
     return next((code for prefix, code in _HALT_CATEGORIES.items() if reason.startswith(prefix)), "strategy_halt")
 
 
-def _state(data):
+def _state(data, now_ms):
     if data["lifecycle"] != "running":
         return data["lifecycle"]
     if data["halt_reason"]:
         return "halted"
     if not data["enabled"]:
         return "disabled"
+    if data.get("account_audit") in ("waiting", "mismatch"):
+        return "account_audit_" + data["account_audit"]
+    if data.get("account_audit") == "matched":
+        if now_ms < data["audit_cutoff_ms"]:
+            return "clock_mismatch"
+        if now_ms > data["audit_valid_until_ms"]:
+            return "account_audit_expired"
     if data["draining"]:
         return "draining"
     if not data["maker_ready"] or not data["hedge_ready"]:
@@ -57,8 +65,27 @@ def _valid(data):
         "schema", "heartbeat_ms", "lifecycle", "halt_reason", "pending_orders",
         "net_exposure", *_FLAGS,
     }
-    if required != data.keys() or data["schema"] != 1 or type(data["schema"]) is not int:
+    schema = data.get("schema")
+    if type(schema) is not int or schema not in (1, 2):
         return False
+    if schema == 2:
+        required.update(("account_audit", "audit_cutoff_ms", "audit_valid_until_ms", "hedge_tier"))
+    if required != data.keys():
+        return False
+    if schema == 2:
+        status = data["account_audit"]
+        if status not in ("disabled", "waiting", "matched", "mismatch"):
+            return False
+        if data["hedge_tier"] not in (None, "immediate", "internal", "partial", "urgent"):
+            return False
+        cutoff, expires = data["audit_cutoff_ms"], data["audit_valid_until_ms"]
+        if cutoff is not None and (type(cutoff) is not int or cutoff < 0):
+            return False
+        if status == "matched":
+            if cutoff is None or type(expires) is not int or expires < cutoff:
+                return False
+        elif expires is not None or (status == "disabled" and cutoff is not None):
+            return False
     if type(data["heartbeat_ms"]) is not int or data["heartbeat_ms"] < 0:
         return False
     if data["lifecycle"] not in ("starting", "running", "stopped"):
@@ -96,7 +123,7 @@ class LiveHealth:
         return self.drain_path.exists()
 
     def _write(self, lifecycle, fields):
-        payload = dict(fields, schema=1, lifecycle=lifecycle, heartbeat_ms=_now_ms())
+        payload = dict(fields, schema=2 if "account_audit" in fields else 1, lifecycle=lifecycle, heartbeat_ms=_now_ms())
         if not _valid(payload):
             raise ValueError("invalid health snapshot fields")
         name = None
@@ -115,7 +142,9 @@ class LiveHealth:
     def publish(
         self, *, maker_ready: bool, hedge_ready: bool, maker_stale: bool, hedge_stale: bool,
         pending_orders: int | None, net_exposure: Decimal | None, halt_reason: str | None,
-        enabled: bool = True, draining: bool = False,
+        enabled: bool = True, draining: bool = False, account_audit: str = "disabled",
+        audit_cutoff_ms: int | None = None, audit_valid_until_ms: int | None = None,
+        hedge_tier: str | None = None,
     ):
         fields = {
             "maker_ready": maker_ready, "hedge_ready": hedge_ready,
@@ -124,6 +153,9 @@ class LiveHealth:
             "net_exposure": str(net_exposure) if net_exposure is not None else None,
             "halt_reason": _category(halt_reason), "enabled": enabled, "draining": draining,
         }
+        if account_audit != "disabled" or hedge_tier is not None or audit_cutoff_ms is not None or audit_valid_until_ms is not None:
+            fields.update(account_audit=account_audit, audit_cutoff_ms=audit_cutoff_ms,
+                          audit_valid_until_ms=audit_valid_until_ms, hedge_tier=hedge_tier)
         self._write("running", fields)
         self._last = fields
 
@@ -141,13 +173,14 @@ def read_health(path: Path, max_age_ms: int = 10000, *, now_ms: int | None = Non
         return {"state": "unavailable"}
     if not _valid(data):
         return {"state": "invalid_snapshot"}
-    age = (_now_ms() if now_ms is None else now_ms) - data["heartbeat_ms"]
+    current = _now_ms() if now_ms is None else now_ms
+    age = current - data["heartbeat_ms"]
     if age < 0:
         state = "clock_mismatch"
     elif age > max_age_ms:
         state = "heartbeat_expired"
     else:
-        state = _state(data)
+        state = _state(data, current)
     return {**data, "age_ms": age, "state": state}
 
 

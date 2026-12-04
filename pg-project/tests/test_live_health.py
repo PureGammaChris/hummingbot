@@ -69,6 +69,29 @@ class LiveHealthTests(unittest.TestCase):
         self.assertFalse(LiveHealth(self.path.with_name("other.json")).drain_requested)
         self.assertTrue(self.health.drain_path.exists())
 
+    def test_external_audit_watch_expires_before_heartbeat(self):
+        with patch("pgmm.live_health._now_ms", return_value=1900):
+            self.publish(account_audit="matched", audit_cutoff_ms=1000, audit_valid_until_ms=2000,
+                         hedge_tier="partial")
+        active = read_health(self.path, now_ms=2000)
+        self.assertEqual((active["state"], active["hedge_tier"]), ("healthy", "partial"))
+        self.assertEqual(read_health(self.path, now_ms=2001)["state"], "account_audit_expired")
+
+    def test_matched_statement_ahead_of_probe_clock_is_unhealthy(self):
+        with patch("pgmm.live_health._now_ms", return_value=1000):
+            self.publish(account_audit="matched", audit_cutoff_ms=1100, audit_valid_until_ms=1500)
+        self.assertEqual(read_health(self.path, now_ms=1001)["state"], "clock_mismatch")
+
+    def test_unavailable_or_inconsistent_evidence_is_unhealthy(self):
+        for status in ("waiting", "mismatch"):
+            self.publish(account_audit=status)
+            self.assertEqual(read_health(self.path)["state"], "account_audit_" + status)
+        with self.assertRaises(ValueError):
+            self.publish(account_audit="matched", audit_cutoff_ms=3000, audit_valid_until_ms=2000)
+        self.publish(account_audit="mismatch", halt_reason="account audit private account id")
+        self.assertEqual(read_health(self.path)["halt_reason"], "account_audit")
+        self.assertNotIn("private account", self.path.read_text())
+
     def test_concurrent_reader_sees_only_complete_snapshots(self):
         self.publish()
         results = []

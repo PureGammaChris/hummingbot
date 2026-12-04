@@ -4,6 +4,8 @@ set -eu
 python /repo/pg-project/integration/hummingbot_smoke.py
 python /repo/pg-project/integration/live_smoke.py
 python /repo/pg-project/integration/private_gateway_smoke.py
+python /repo/pg-project/integration/hedge_retention_smoke.py
+python /repo/pg-project/integration/account_audit_smoke.py
 python /repo/pg-project/integration/check_uat_topology.py
 
 preflight=/repo/pg-project/ops/connector_preflight.py

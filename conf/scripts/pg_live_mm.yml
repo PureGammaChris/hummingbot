@@ -8,6 +8,16 @@ hedge_connector: kucoin
 trading_pair: ETH-USDT
 # Stable ID for this pair of dedicated accounts. Keep its persistent data volume across restarts.
 account_scope: pg-primary
+# For independent-account admission, supply both private subaccount IDs and
+# mount the publisher directory read-only at /run/pg-account-evidence.
+account_audit_required: false
+account_snapshot_file: pg-account-snapshot.json
+account_snapshot_max_age_seconds: 60
+account_snapshot_settlement_grace_seconds: 2
+maker_subaccount: null
+hedge_subaccount: null
+account_base_tolerance: '0'
+account_quote_tolerance: '0'
 # Amounts use ETH, notional and loss use USDT, fees and edge use basis points.
 quote_amount: '0.01'
 maker_target_base: '1'
@@ -15,6 +25,11 @@ max_maker_deviation: '0.3'
 max_order_notional: '100'
 max_net_base: '0.03'
 hedge_dust_base: '0.0001'
+# Omission hedges confirmed inventory above dust immediately. Optional retention example:
+# hedge_retention:
+#   internal_limit: '0.015'   # Base units across the two dedicated accounts.
+#   partial_ratio: '0.5'      # Fraction of confirmed net exposure to cover.
+#   max_wait_ms: 3000         # Escalate to full hedge before max_exposure_seconds.
 # Loss measured since the durable journal began, including previous process runs.
 max_session_loss: '10'
 maker_fee_bps: '10'
