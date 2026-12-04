@@ -6,14 +6,16 @@
 
 1. 从被测 Git 提交检出完整源码。在 Hummingbot v2.18.0 的固定运行时中安装私有做市连接器及其 FIX 引擎，以公司镜像仓库的 **digest** 标识最终镜像。确认场所标识、原生 post-only 行为、唯一订单标识、执行回报以及撤单最终累计量的查询均可用。[私有连接器契约](private-connector.md)
 2. 由内网部署系统设置绝对路径 `PG_PRIVATE_ROOT`，为同一个专用子账户和交易对只分配一个活动实例及一个持久化数据卷。准备其中的 `conf/`、`data/`、`logs/`、`certs/`。在 Hummingbot 客户端初始化私有配置及两个连接器的加密凭据。把配置密码文件交给部署系统，通过 `PG_HB_PASSWORD_FILE` 指定路径。挂载的 `conf/scripts/pg_live_mm.yml` 从仓库样例复制。修改连接器、交易对、费用、资金、敞口、亏损和时间限额；UAT 操作员在账户和通路确认后启用该配置。
-3. 设置 `PG_HB_IMAGE` 为已检查的私有镜像摘要，配置内网 DNS、VPN、场所 IP 白名单和必要的出口规则。标准 Compose 使用 bridge 网络，无对外监听端口。网络接入由内网平台提供。运行以下命令，前两步只解析部署或检查已安装连接器，最后一步会以真实连接器协议启动订单流。UAT 必须使用场所确认的 UAT 会话、账户与端点。
+3. 设置 `PG_HB_IMAGE` 为已检查的私有镜像摘要，配置内网 DNS、VPN、场所 IP 白名单和必要的出口规则。把交易对所属的私有做市驱动注册名设置为 `PG_MAKER_CONNECTOR`。标准 Compose 使用 bridge 网络，无对外监听端口。网络接入由内网平台提供。运行以下命令，前两步只解析部署或检查已安装连接器，最后一步会以真实连接器协议启动订单流。UAT 必须使用场所确认的 UAT 会话、账户与端点。
 
 ```sh
 docker compose -f pg-project/deploy/compose.private.yml config --quiet
-docker compose -f pg-project/deploy/compose.private.yml run --rm --no-deps --entrypoint python worker /pg-ops/connector_preflight.py --help
+docker compose -f pg-project/deploy/compose.private.yml run --rm --no-deps --entrypoint python worker /pg-ops/connector_preflight.py --discover-only "$PG_MAKER_CONNECTOR"
 docker compose -f pg-project/deploy/compose.private.yml up -d worker
 docker compose -f pg-project/deploy/compose.private.yml ps
 ```
+
+首次启动使用有明确期初资金、没有外部未结委托的专用现货子账户。策略净敞口和损益从该基线计算；期初现货库存的市值不自动作为新增做市收益。禁止日常通过更换作用域或删除账本恢复下单。
 
 每个新部署单独核对图像摘要、私有连接器修订、公开策略提交和脱敏风险配置摘要。内部仓库保留对应部署清单。Compose 的重启策略要求调度方先查看回报与持久化状态，再恢复实例。多节点需由基础设施提供单活租约及失效节点隔离。一个主机的 SQLite 文件锁无法隔离另一台宿主机的私有副本。
 
@@ -21,7 +23,9 @@ docker compose -f pg-project/deploy/compose.private.yml ps
 
 依次观测双腿就绪、盘口新鲜、交易规则有效和额度充足；在场所 UAT 触发部分成交、同一 ExecID 重发、撤单与成交竞态、会话断开重连、报单结果未知、深度耗尽、心跳中断和亏损停机。验收须持有独立于本地账本的订单、逐笔成交、费用和账户变动。未知数量、账目差异、状态冲突应触发停止和对账。FIX 传输序号与业务成交 ID 分开去重。持久化 FIX 序号、重传缓存和会话日切属于私有引擎职责。
 
-计划停机使用 drain 标记，等待做市委托撤销、对冲和成交回报结清，按专用子账户对账，再停止容器。异常断电时由独立监控探针发现过期心跳，由值班人员使用场所侧撤单/风险控制并复核两腿。每次切换部署镜像前留存 SQLite 的一致性备份及原始网关流水。回退后使用兼容的账本继续对账，禁止通过回滚账本丢弃已发生的成交。[健康与排空](live-health.md) · [恢复与对账](gateway-recovery.md)
+计划停机使用 drain 标记，等待做市委托撤销、对冲和成交回报结清，按专用子账户对账，再停止容器。异常断电时由独立监控探针发现过期心跳，由值班人员使用场所侧撤单/风险控制并复核两腿。对于 FIX 4.4，使用独立的 drop-copy 与策略数据库逐单核对。检查覆盖部分成交、重复执行报告、撤单终态、净基础币和计价币费用。真实资产变动还要与独立账单核对。[FIX 对账命令与字段映射](fix-dropcopy.md)
+
+每次切换部署镜像前留存 SQLite 的一致性备份及原始网关流水。回退后使用兼容的账本继续对账，禁止通过回滚账本丢弃已发生的成交。[健康与排空](live-health.md) · [恢复与对账](gateway-recovery.md)
 
 ## 发布证据
 
