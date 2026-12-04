@@ -74,18 +74,20 @@ jobs:
           set -eu
           tag=$(python -c 'import tomllib; print("pg-v" + tomllib.load(open("pg-project/pyproject.toml", "rb"))["project"]["version"])')
           [[ "$tag" =~ ^pg-v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          git archive --format=tar.gz --prefix="pg-humming-AMM-$tag/" \
+            --output="pg-project/dist/pg-humming-AMM-$tag.tar.gz" "$GITHUB_SHA"
           if git rev-parse --verify --quiet "refs/tags/$tag" >/dev/null; then
             test "$(git rev-parse "refs/tags/$tag^{commit}")" = "$GITHUB_SHA"
           else
             gh api --method POST "repos/$GH_REPO/git/refs" -f "ref=refs/tags/$tag" -f "sha=$GITHUB_SHA" >/dev/null
           fi
           cd pg-project/dist
-          sha256sum *.whl > SHA256SUMS
+          sha256sum *.whl *.tar.gz > SHA256SUMS
           if ! gh release view "$tag" >/dev/null 2>&1; then
             gh release create "$tag" --verify-tag --draft --generate-notes
           fi
           if [[ "$(gh release view "$tag" --json isDraft --jq .isDraft)" = true ]]; then
-            gh release upload "$tag" *.whl SHA256SUMS --clobber
+            gh release upload "$tag" *.whl *.tar.gz SHA256SUMS --clobber
             gh release edit "$tag" --draft=false
           else
             mkdir existing

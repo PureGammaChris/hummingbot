@@ -23,11 +23,11 @@ make hummingbot-check
 
 ## 标签与回退
 
-维护者在 main 合入候选代码、审查包版本和 CI 结果。CI 在临时 runner 中构建并测试 wheel。商用资格证据由独立运行环境为确切提交签署，仓库内只维护验证器。维护者完成验收后从 main 手动触发 **PG Qualified Release**。工作流重新运行 PG Verify，核对签名、提交及固定上游祖先，再重新构建、安装并回放该 wheel。通过这些步骤后才会创建 `pg-vMAJOR.MINOR.PATCH` 标签和 GitHub Release，包含 wheel 与 SHA256SUMS。对相同版本和提交的重试核对已经发布的校验和。
+维护者在 main 合入候选代码、审查包版本和 CI 结果。CI 在临时 runner 中构建并测试 wheel。商用资格证据由独立运行环境为确切提交签署，仓库内只维护验证器。维护者完成验收后从 main 手动触发 **PG Qualified Release**。工作流重新运行 PG Verify，核对签名、提交及固定上游祖先，再重新构建、安装并回放该 wheel。通过这些步骤后才会创建 `pg-vMAJOR.MINOR.PATCH` 标签和 GitHub Release，包含 wheel、从同一提交导出的完整部署源码归档（包括实盘脚本、配置模板、上游框架及文档）与二者的 SHA256SUMS。对相同版本和提交的重试核对已经发布的校验和。
 
 GitHub 仓库管理员需在 Settings → Environments 配置 `pg-commercial-qualification`，限定 main、开启必需的独立审查并防止自行批准。在此环境添加独立签发方公钥的 Base64 值为变量 `PG_QUALIFICATION_PUBLIC_KEY_B64`，将证据 JSON 与独立签名的 Base64 值分别保存为环境 secrets `PG_QUALIFICATION_EVIDENCE_B64`、`PG_QUALIFICATION_SIGNATURE_B64`。签名私钥保留在外部签发系统。发布作业在验签时临时解码这三项，退出该步骤即删除文件；任何缺失或验证失败都会中断发布。通过仓库规则保护 main、资格验证脚本、工作流和 `pg-v*` 标签，限制手动创建或移动标签的权限。
 
-下载同一 Release 的 wheel 和 SHA256SUMS 后，在独立目录执行：
+下载同一 Release 的 wheel、源码归档和 SHA256SUMS 后，在独立目录执行：
 
 ```sh
 sha256sum --check SHA256SUMS
