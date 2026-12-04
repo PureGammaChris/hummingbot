@@ -6,6 +6,8 @@
 - 纸面入口为 `conf/scripts/pg_paper_mm.yml`。现货余额和撮合使用 Hummingbot 模拟器。
 - 实盘入口为 `conf/scripts/pg_live_mm.yml`。运行时会调用真实连接器；样例禁用发单。每个场所的原始认证材料只进入内部实例。[内网部署](docs/private-deployment.md) · [开停机监控](docs/live-health.md) · [FIX 对账](docs/fix-dropcopy.md)
 
+内网 UAT 使用单独的做市和对冲驱动。独立网关回放演练可在源码根目录运行 `python pg-project/integration/rehearse_gateway.py`，它会模拟部分成交后进程退出、漏记回报、对账补录及一次性重启许可。输出中的 `synthetic` 和 `release_eligible` 区分演练与真实场所证据。[UAT 配置](examples/private-uat.yml)
+
 ## 五分钟运行
 
 回放核心只需 Python 3.11+，默认使用仓库内的合成行情，无需交易凭据。

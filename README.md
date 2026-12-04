@@ -2,7 +2,7 @@
 
 PG 做市与交易系统基于 Hummingbot v2.18.0。此仓库保留完整的上游源码与提交历史。PG 的核心包位于 `pgmm/`，适配器使用本仓库的 Hummingbot Strategy V2 和现货连接器接口。
 
-实盘入口为 `scripts/pg_live_mm.py`。参考做市腿使用 Binance 原生 post-only 现货单，KuCoin 对冲腿使用带滑点限价、超时撤单和终态核验的现货委托。私有场所在内网安装原生做市连接器。当前发布资格为待内网 UAT 与实盘 canary 验收。
+实盘入口为 `scripts/pg_live_mm.py`。参考做市腿使用 Binance 原生 post-only 现货单，KuCoin 对冲腿使用带滑点限价、超时撤单和终态核验的现货委托。内网 UAT 同时使用测试做市会话和测试对冲会话，配置从[双场所 UAT 样例](pg-project/examples/private-uat.yml)开始。当前发布资格为待内网 UAT 与实盘 canary 验收。
 
 [实盘部署与验收](pg-project/docs/private-deployment.md) · [FIX 成交对账](pg-project/docs/fix-dropcopy.md) · [停机恢复](pg-project/docs/gateway-recovery.md)
 
