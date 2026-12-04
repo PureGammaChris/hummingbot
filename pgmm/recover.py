@@ -105,7 +105,8 @@ def recover(journal: LiveJournal, statement: dict, *, apply: bool = False) -> di
             if latest_creation is not None and cutoff < latest_creation:
                 raise ValueError("statement precedes a known order")
             latest_fill = db.execute("SELECT MAX(timestamp_ms) FROM fills").fetchone()[0]
-            if latest_fill is not None and latest_fill > cutoff:
+            latest_native = db.execute("SELECT MAX(timestamp_ms) FROM live_execution_times").fetchone()[0]
+            if any(ts is not None and ts > cutoff for ts in (latest_native, latest_fill)):
                 raise ValueError("statement precedes an existing receipt")
 
             touched = set()
@@ -126,9 +127,10 @@ def recover(journal: LiveJournal, statement: dict, *, apply: bool = False) -> di
                 mid = journal.fill_mid(order.venue, symbol, exec_id)
                 if mid is None:
                     mid = _amount(row, "reference_mid")
+                original = journal.fill_timestamp_ms(order.venue, symbol, exec_id)
                 fill = Fill(order.venue, exec_id, symbol, order.role, row["side"], quantity, price,
-                            mid, quote_fee + base_fee * price, timestamp)
-                journal.record_fill(order.client_id, fill, gross_quantity=gross)
+                            mid, quote_fee + base_fee * price, timestamp if original is None else original)
+                journal.record_fill(order.client_id, fill, gross_quantity=gross, execution_time_ms=timestamp)
                 touched.add(order.client_id)
 
             confirmed = set()
@@ -168,6 +170,8 @@ def recover(journal: LiveJournal, statement: dict, *, apply: bool = False) -> di
             db.execute("INSERT INTO live_recoveries VALUES (?, ?, ?, ?, ?, ?)",
                        (reference, digest, cutoff, reason or "pre-start reconciliation", canonical,
                         datetime.now(timezone.utc).isoformat()))
+            highwater = db.execute("SELECT COALESCE(MAX(rowid),0) FROM fills").fetchone()[0]
+            db.execute("INSERT INTO live_audit_baselines VALUES (?,?,?)", (reference, cutoff, highwater))
             db.execute("DELETE FROM live_halt")
             db.execute("INSERT OR REPLACE INTO live_start_grant VALUES (1, ?)", (reference,))
             if not apply:

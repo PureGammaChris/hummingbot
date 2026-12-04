@@ -65,6 +65,13 @@ class LiveJournal:
                     reference TEXT PRIMARY KEY, sha256 TEXT NOT NULL, cutoff_ms INTEGER NOT NULL,
                     prior_reason TEXT NOT NULL, statement TEXT NOT NULL, applied_utc TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS live_execution_times (
+                    venue TEXT NOT NULL, symbol TEXT NOT NULL, trade_id TEXT NOT NULL,
+                    timestamp_ms INTEGER NOT NULL, PRIMARY KEY (venue,symbol,trade_id)
+                );
+                CREATE TABLE IF NOT EXISTS live_audit_baselines (
+                    reference TEXT PRIMARY KEY, cutoff_ms INTEGER NOT NULL, fill_rowid INTEGER NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS live_unsent (
                     client_id TEXT PRIMARY KEY
                 );
@@ -97,6 +104,20 @@ class LiveJournal:
 
     def fill_mid(self, venue: str, symbol: str, trade_id: str) -> Decimal | None:
         return self._ledger.fill_mid(venue, symbol, trade_id)
+
+    def fill_timestamp_ms(self, venue: str, symbol: str, trade_id: str) -> int | None:
+        """Return the originally booked receipt time, including legacy callback times."""
+        row = self._db.execute(
+            "SELECT timestamp_ms FROM fills WHERE venue=? AND symbol=? AND trade_id=?", (venue, symbol, trade_id)
+        ).fetchone()
+        return row[0] if row else None
+
+    def native_execution_ms(self, venue: str, symbol: str, trade_id: str) -> int | None:
+        row = self._db.execute(
+            "SELECT timestamp_ms FROM live_execution_times WHERE venue=? AND symbol=? AND trade_id=?",
+            (venue, symbol, trade_id),
+        ).fetchone()
+        return row[0] if row else None
 
     def _has_history(self) -> bool:
         row = self._db.execute("""
@@ -242,7 +263,8 @@ class LiveJournal:
             self._db.execute("UPDATE live_orders SET exchange_id=?,status=? WHERE client_id=?",
                              (exchange_id, status, client_id))
 
-    def record_fill(self, client_id: str, fill: Fill, gross_quantity: Decimal | None = None) -> bool:
+    def record_fill(self, client_id: str, fill: Fill, gross_quantity: Decimal | None = None, *,
+                    execution_time_ms: int | None = None) -> bool:
         gross = _number(fill.quantity if gross_quantity is None else gross_quantity, "gross quantity")
         if gross <= 0:
             raise ValueError("gross fill quantity must be positive")
@@ -259,6 +281,20 @@ class LiveJournal:
             booked = self._ledger._record_fill_in_transaction(fill)
             if booked == bool(prior):
                 raise RuntimeError("ledger execution and order journal disagree")
+            if execution_time_ms is not None:
+                _timestamp(execution_time_ms)
+                attested = self.native_execution_ms(*key)
+                if attested is not None and attested != execution_time_ms:
+                    raise DuplicateEventError(f"conflicting exchange execution timestamp for {key}")
+                if prior and attested is None:
+                    earliest = self._db.execute("""
+                        SELECT MIN(b.cutoff_ms) FROM fills f JOIN live_audit_baselines b ON f.rowid<=b.fill_rowid
+                        WHERE f.venue=? AND f.symbol=? AND f.trade_id=?
+                    """, key).fetchone()[0]
+                    if earliest is not None and execution_time_ms > earliest:
+                        raise ValueError("new execution time contradicts independent account baseline")
+                self._db.execute("INSERT OR IGNORE INTO live_execution_times VALUES (?,?,?,?)",
+                                 (*key, execution_time_ms))
             if prior:
                 return False
             cumulative = order.filled_quantity + gross
