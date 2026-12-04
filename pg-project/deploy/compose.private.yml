@@ -1,0 +1,35 @@
+name: pg-humming-amm
+services:
+  worker:
+    image: ${PG_HB_IMAGE:?set the digest-pinned internal Hummingbot image}
+    init: true
+    restart: "no"
+    stop_grace_period: 90s
+    entrypoint: ["python", "/pg-ops/start_worker.py"]
+    environment:
+      PYTHONPATH: /home/hummingbot
+    secrets:
+      - hb_config_password
+    volumes:
+      - ../../pgmm:/home/hummingbot/pgmm:ro
+      - ../../scripts/pg_live_mm.py:/home/hummingbot/scripts/pg_live_mm.py:ro
+      - ../ops:/pg-ops:ro
+      - ${PG_PRIVATE_ROOT:?set an absolute private runtime directory}/conf:/home/hummingbot/conf
+      - ${PG_PRIVATE_ROOT}/data:/home/hummingbot/data
+      - ${PG_PRIVATE_ROOT}/logs:/home/hummingbot/logs
+      - ${PG_PRIVATE_ROOT}/certs:/home/hummingbot/certs:ro
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+    healthcheck:
+      test: ["CMD", "python", "/pg-ops/start_worker.py", "--probe"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 45s
+
+secrets:
+  hb_config_password:
+    file: ${PG_HB_PASSWORD_FILE:?set the private password file path}
