@@ -1,3 +1,19 @@
+# pg-humming-AMM
+
+PG 做市与交易系统基于 Hummingbot v2.18.0。此仓库保留完整的上游源码与提交历史。PG 的核心包位于 `pgmm/`，适配器使用本仓库的 Hummingbot Strategy V2 和现货连接器接口。
+
+从仓库根目录运行：
+
+```sh
+python -m pgmm replay
+make -C pg-project check
+make -C pg-project hummingbot-check
+```
+
+[PG 策略与配置](pg-project/README.md) · [Hummingbot 接入](pg-project/docs/hummingbot.md) · [运维与交付](pg-project/docs/operations.md)
+
+## 上游 Hummingbot 项目说明
+
 ![Hummingbot](https://github.com/user-attachments/assets/3213d7f8-414b-4df8-8c1b-a0cd142a82d8)
 
 ----

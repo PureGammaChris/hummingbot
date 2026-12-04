@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools==80.9.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pg-humming-amm"
+version = "0.1.0"
+description = "Paper market-making, inventory hedging and P&L replay for Hummingbot strategy development"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[tool.setuptools]
+packages = ["pgmm"]
+
+[tool.setuptools.package-data]
+pgmm = ["data/*.json", "data/*.jsonl"]

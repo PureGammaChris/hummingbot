@@ -1,0 +1,29 @@
+# Synthetic single-symbol replay. Each table overrides the built-in defaults.
+# Decimal inputs accept strings or TOML numbers. All *_ms fields use integer ms.
+[session]
+symbol = "BASE-QUOTE"
+allocated_capital = "1000"     # Quote currency used to normalize returns.
+loss_limit = "10"              # Halt maker quotes at this cumulative net loss.
+maker_fee_bps = "1"            # Negative values model maker rebates.
+volatility_window_ms = 0       # Set a positive window to estimate volatility from observed mids.
+quote_interval_ms = 250
+hedge_interval_ms = 250
+flow_window_ms = 5000
+
+[quotes]
+order_size = "0.1"             # Base units per level.
+levels = 2
+tick_size = "0.01"
+lot_size = "0.001"
+min_notional = "1"             # Quote currency per order.
+max_age_ms = 2000
+
+[hedge]
+internal_limit = "0.25"        # Base units retained inside the risk budget.
+hard_limit = "0.48"            # Maximum absolute base exposure across venues.
+partial_ratio = "0.5"
+max_wait_ms = 2500
+max_book_age_ms = 2000
+flow_volume_threshold = "0.10" # Filled customer volume in the trailing window.
+flow_trade_threshold = 2
+flow_concentration = "0.75"    # Absolute signed flow divided by gross flow.

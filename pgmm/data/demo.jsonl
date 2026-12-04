@@ -1,0 +1,12 @@
+{"type":"book","ts":1000,"seq":50,"bids":[["99.90","2"]],"asks":[["100.10","2"]]}
+{"type":"venue","ts":1010,"name":"paper-east","bid":"99.98","ask":"100.02","bid_depth":"0.04","ask_depth":"0.04","fee_bps":"1"}
+{"type":"venue","ts":1020,"name":"paper-west","bid":"99.96","ask":"100.04","bid_depth":"0.50","ask_depth":"0.50","fee_bps":"2"}
+{"type":"trade","ts":1200,"id":"t1","side":"buy","qty":"0.08","price":"101","cohort":"A"}
+{"type":"trade","ts":1500,"id":"t2","side":"buy","qty":"0.12","price":"101","cohort":"A"}
+{"type":"delta","ts":1700,"seq":51,"bids":[["99.90","0"],["100.00","2"]],"asks":[["100.10","0"],["100.20","1"]]}
+{"type":"trade","ts":1800,"id":"t3","side":"sell","qty":"0.05","price":"99","cohort":"B"}
+{"type":"delta","ts":1900,"seq":53,"bids":[["100.00","1"]],"asks":[]}
+{"type":"clock","ts":4100}
+{"type":"book","ts":4200,"seq":55,"bids":[["99.85","3"]],"asks":[["100.05","2"]]}
+{"type":"venue","ts":4300,"name":"paper-west","bid":"99.94","ask":"99.96","bid_depth":"1","ask_depth":"1","fee_bps":"2"}
+{"type":"clock","ts":5200}

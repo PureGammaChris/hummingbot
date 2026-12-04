@@ -1,0 +1,16 @@
+script_file_name: pg_paper_mm.py
+controllers_config: []
+exchange: binance_paper_trade
+trading_pair: ETH-USDT
+refresh_seconds: 5
+quote_model:
+  target_inventory: '1'
+  max_inventory: '0.5'
+  order_size: '0.02'
+  tick_size: '0.01'
+  lot_size: '0.001'
+  min_quantity: '0.001'
+  min_notional: '5'
+  levels: 2
+  cost_floor_bps: '12'
+  max_age_ms: 3000

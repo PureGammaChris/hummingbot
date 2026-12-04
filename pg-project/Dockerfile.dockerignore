@@ -1,0 +1,5 @@
+*
+!pgmm/
+!pgmm/**
+**/__pycache__/
+**/*.pyc

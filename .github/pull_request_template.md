@@ -1,4 +1,6 @@
-**Before submitting this PR, please make sure**:
+For PG changes targeting main, use a conventional title such as `feat(quotes): adjust inventory skew` and fill in the [PG change checklist](PULL_REQUEST_TEMPLATE/pg.md).
+
+**Before submitting an upstream Hummingbot PR, please make sure**:
 
 - [ ] Your code builds clean without any errors or warnings
 - [ ] Tests all pass
