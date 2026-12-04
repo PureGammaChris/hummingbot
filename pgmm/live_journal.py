@@ -38,6 +38,7 @@ class LiveJournal:
     """
 
     def __init__(self, db_path: str | Path) -> None:
+        self._dispatchable: set[str] = set()
         path = Path(db_path).resolve()
         self._lease = open(path.with_name(path.name + ".lock"), "a+b")
         try:
@@ -64,6 +65,10 @@ class LiveJournal:
                     reference TEXT PRIMARY KEY, sha256 TEXT NOT NULL, cutoff_ms INTEGER NOT NULL,
                     prior_reason TEXT NOT NULL, statement TEXT NOT NULL, applied_utc TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS live_unsent (
+                    client_id TEXT PRIMARY KEY
+                );
+                CREATE INDEX IF NOT EXISTS live_matches_by_order ON live_matches(client_id);
                 CREATE TABLE IF NOT EXISTS live_order_confirmations (
                     client_id TEXT PRIMARY KEY, statement_reference TEXT NOT NULL
                 );
@@ -126,6 +131,10 @@ class LiveJournal:
         # Pre-migration history has no confirmations and is reconciled on its next start.
         rows = self._db.execute("""
             SELECT client_id FROM live_orders EXCEPT SELECT client_id FROM live_order_confirmations
+            EXCEPT
+            SELECT u.client_id FROM live_unsent AS u JOIN live_orders AS o USING(client_id)
+            WHERE o.status='rejected' AND o.exchange_id IS NULL AND o.filled_quantity='0'
+              AND NOT EXISTS(SELECT 1 FROM live_matches AS m WHERE m.client_id=u.client_id)
         """)
         return {r[0] for r in rows}
 
@@ -190,7 +199,34 @@ class LiveJournal:
                 return False
             self._invalidate_start_grant(client_id)
             self._db.execute("INSERT INTO live_orders VALUES (?, ?, ?, ?, ?, ?, ?, ?, '0', 'pending', NULL)", fields)
+        self._dispatchable.add(client_id)
         return True
+
+    def claim_send(self, client_id: str) -> None:
+        """Call immediately before connector handoff. A crash after claim stays unresolved."""
+        order = self._require_order(client_id)
+        if client_id not in self._dispatchable or order.status != "pending" or self.halt_reason():
+            raise ValueError("order has no active dispatch right")
+        self._dispatchable.remove(client_id)
+
+    def _is_unsent(self, client_id: str) -> bool:
+        return self._db.execute("SELECT 1 FROM live_unsent WHERE client_id=?", (client_id,)).fetchone() is not None
+
+    def abandon_unsent(self, client_id: str) -> None:
+        """Close only this instance's intent that never crossed the connector boundary."""
+        with self._ledger._writer():
+            order = self._require_order(client_id)
+            has_match = self._db.execute("SELECT 1 FROM live_matches WHERE client_id=? LIMIT 1", (client_id,)).fetchone()
+            if order.exchange_id is not None or order.filled_quantity or has_match:
+                raise ValueError("venue activity prevents local abandonment")
+            if self._is_unsent(client_id) and order.status == "rejected":
+                return
+            if client_id not in self._dispatchable or order.status != "pending":
+                raise ValueError("cannot prove this intent was never handed to the connector")
+            self._invalidate_start_grant(client_id)
+            self._db.execute("INSERT INTO live_unsent VALUES (?)", (client_id,))
+            self._db.execute("UPDATE live_orders SET status='rejected' WHERE client_id=?", (client_id,))
+        self._dispatchable.remove(client_id)
 
     def accept(self, client_id: str, exchange_id: str) -> None:
         _label(exchange_id, "exchange_id")
@@ -245,6 +281,8 @@ class LiveJournal:
             raise ValueError("unsupported terminal order state")
         with self._ledger._writer():
             order = self._require_order(client_id)
+            if self._is_unsent(client_id):
+                raise ValueError("external order report conflicts with a locally abandoned intent")
             if order.status == status:
                 return
             if order.status not in ("open", "pending"):

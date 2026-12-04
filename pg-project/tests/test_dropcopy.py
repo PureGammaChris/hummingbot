@@ -2,6 +2,8 @@
 
 import importlib.util
 import json
+import sqlite3
+from contextlib import closing
 import tempfile
 import unittest
 from decimal import Decimal as D
@@ -185,3 +187,43 @@ class DropCopyTest(unittest.TestCase):
         finally:
             j.close()
         self.assertIn("journal_scope_mismatch", self.check()["errors"])
+
+    def prepare_abandoned_intent(self):
+        j = LiveJournal(self.journal)
+        try:
+            j.begin("locally-abandoned", "maker", "X-Y", "maker", "buy", D(2), D(10), 1200)
+            j.finish("locally-abandoned", "rejected")
+        finally:
+            j.close()
+        with closing(sqlite3.connect(self.journal)) as db, db:
+            db.execute("CREATE TABLE IF NOT EXISTS live_unsent (client_id TEXT PRIMARY KEY)")
+            db.execute("INSERT INTO live_unsent VALUES ('locally-abandoned')")
+
+    def test_local_proof_excludes_only_unsent_order_and_remote_report_contradicts_it(self):
+        self.prepare_abandoned_intent()
+        result = self.check()
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["counts"]["local_unsent"], 1)
+        self.assertEqual(result["counts"]["journal_orders"], 1)
+        unexpected = self.rows[0] | {"11": "locally-abandoned", "37": "NONE", "17": "reject-abandoned",
+                                     "150": "8", "39": "8", "151": "0"}
+        self.assertIn("fix_report_for_local_unsent_order", self.check([*self.rows, unexpected])["errors"])
+
+    def test_legacy_db_requires_remote_evidence_even_for_rejected_intent(self):
+        self.prepare_abandoned_intent()
+        with closing(sqlite3.connect(self.journal)) as db, db:
+            db.execute("DROP TABLE live_unsent")
+        result = self.check()
+        self.assertEqual(result["errors"].get("missing_fix_orders"), 1)
+        self.assertEqual(result["counts"]["local_unsent"], 0)
+
+    def test_unsent_marker_conflicting_with_order_identity_or_ledger_fill_fails(self):
+        self.prepare_abandoned_intent()
+        with closing(sqlite3.connect(self.journal)) as db:
+            db.execute("UPDATE live_orders SET exchange_id='observed-at-venue' WHERE client_id='locally-abandoned'")
+            db.commit()
+            self.assertIn("invalid_local_unsent_proof", self.check()["errors"])
+            db.execute("UPDATE live_orders SET exchange_id=NULL WHERE client_id='locally-abandoned'")
+            db.execute("UPDATE live_matches SET client_id='locally-abandoned' WHERE trade_id='fill-private'")
+            db.commit()
+            self.assertIn("invalid_local_unsent_proof", self.check()["errors"])

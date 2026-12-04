@@ -108,10 +108,21 @@ def extract(path, scope):
             ON (m.venue,m.symbol,m.client_id)=(o.venue,o.symbol,o.client_id)
             WHERE o.venue=? AND o.symbol=? AND o.created_ms>=? AND o.created_ms<? ORDER BY m.trade_id
         """, selector).fetchall()
-    return orders, fills, matches
+        unsent = set()
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='live_unsent'").fetchone():
+            for cid, status, exchange_id, filled, has_match in db.execute("""
+                SELECT u.client_id,o.status,o.exchange_id,o.filled_quantity,m.client_id IS NOT NULL
+                FROM live_unsent u
+                LEFT JOIN live_orders o ON o.client_id=u.client_id
+                LEFT JOIN live_matches m ON m.client_id=u.client_id
+            """):
+                require(status == "rejected" and exchange_id is None and not has_match and number(filled) == ZERO,
+                        "invalid_local_unsent_proof")
+                unsent.add(cid)
+    return orders, fills, matches, unsent
 
 
-def reconcile_fix(raw, scope, orders, fills, *, trade_id_tag, require_fees, counts, errors):
+def reconcile_fix(raw, scope, orders, fills, *, trade_id_tag, require_fees, counts, errors, unsent):
     seen = {}
     order_reports, verified_limit_orders, terminal, matched = set(), set(), {}, set()
     cumulative = Counter()
@@ -144,6 +155,7 @@ def reconcile_fix(raw, scope, orders, fills, *, trade_id_tag, require_fees, coun
                 (kind == status and status in ("0","4","8","C")), "unsupported_execution_lifecycle")
         require("41" not in tags or kind in ("4","C"), "unsupported_replacement")
         cid = tags.get("41", tags["11"])
+        require(cid not in unsent and tags["11"] not in unsent, "fix_report_for_local_unsent_order")
         require(cid not in terminal, "report_after_terminal_state")
         order_reports.add(cid)
         qty, limit_price, cum, leaves = (number(tags[k]) for k in ("38","44","14","151"))
@@ -232,10 +244,16 @@ def check(path, journal, scope, trade_id_tag="17", require_fees=False):
         require(isinstance(trade_id_tag,str) and trade_id_tag.isdigit(), "invalid_trade_id_tag")
         raw = path.read_bytes()
         report["fix_sha256"] = hashlib.sha256(raw).hexdigest()
-        raw_orders, raw_fills, raw_matches = extract(journal, scope)
-        report["journal_extract_sha256"] = digest([raw_orders, raw_fills, raw_matches])
-        orders, fills = ({r[0]:r for r in rows} for rows in (raw_orders, raw_fills))
-        counts.update({"journal_orders":len(orders), "journal_fills":len(fills)})
+        raw_orders, raw_fills, raw_matches, unsent = extract(journal, scope)
+        local_unsent = sorted(r[0] for r in raw_orders if r[0] in unsent)
+        # Historic receipts with no excluded intents retain their original digest.
+        extract_rows = [raw_orders, raw_fills, raw_matches]
+        if local_unsent:
+            extract_rows.append(local_unsent)
+        report["journal_extract_sha256"] = digest(extract_rows)
+        orders = {r[0]: r for r in raw_orders if r[0] not in unsent}
+        fills = {r[0]: r for r in raw_fills}
+        counts.update({"journal_orders":len(orders), "journal_fills":len(fills), "local_unsent":len(local_unsent)})
         require(orders and fills, "window_requires_orders_and_fills")
         require({(r[0], r[1]) for r in raw_fills} == set(raw_matches), "journal_order_fill_window_mismatch")
         require(all(r[1] in orders for r in raw_fills), "journal_fill_missing_order")
@@ -244,7 +262,7 @@ def check(path, journal, scope, trade_id_tag="17", require_fees=False):
         with localcontext() as ctx:
             ctx.prec = 128
             reconcile_fix(raw, scope, orders, fills, trade_id_tag=trade_id_tag, require_fees=require_fees,
-                          counts=counts, errors=errors)
+                          counts=counts, errors=errors, unsent=unsent)
     except Invalid as exc:
         errors[str(exc)] += 1
     except (OSError, ValueError, sqlite3.Error, UnicodeError, ArithmeticError):

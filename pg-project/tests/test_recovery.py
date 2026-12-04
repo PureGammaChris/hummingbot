@@ -171,3 +171,16 @@ class StatementRecoveryTests(unittest.TestCase):
         recover(self.journal, dict(next_stmt, reference="s3", cutoff_ms=220), apply=True)
         self.assertTrue(self.journal.authorize_start(now_ms=230, max_age_ms=10))
         self.assertFalse(self.journal.authorize_start(now_ms=230, max_age_ms=10))
+
+    def test_verified_local_abandonment_needs_no_external_order_but_contradiction_fails(self):
+        recover(self.journal, self.statement, apply=True)
+        self.assertTrue(self.journal.authorize_start())
+        self.journal.begin("never", "A", "X-Y", "maker", "buy", D(1), D(100), 160)
+        self.journal.abandon_unsent("never")
+        stmt = dict(self.statement, reference="s2", cutoff_ms=180, fills=[], orders=[])
+        recover(self.journal, stmt, apply=True)
+        self.assertTrue(self.journal.authorize_start())
+        false_report = dict(self.statement["orders"][0], client_id="never", exchange_id=None,
+                            status="rejected", cum_qty="0")
+        with self.assertRaisesRegex(ValueError, "locally abandoned"):
+            recover(self.journal, dict(stmt, reference="s3", cutoff_ms=190, orders=[false_report]), apply=True)

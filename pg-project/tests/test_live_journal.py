@@ -72,3 +72,46 @@ class JournalTests(unittest.TestCase):
             self.journal.begin(*("new", *self.intent[1:]))
         self.journal.record_fill("o1", self.fill, gross_quantity=D(1))
         self.journal.finish("o1", "cancelled")
+
+    def test_only_current_never_dispatched_intent_can_be_abandoned(self):
+        self.journal.begin(*self.intent)
+        self.journal.abandon_unsent("o1")
+        self.journal.abandon_unsent("o1")
+        self.restart()
+        self.assertFalse(self.journal.begin(*self.intent))
+        self.assertEqual(self.journal.get_order("o1").status, "rejected")
+        self.assertEqual(self.journal._unverified_orders(), set())
+        with self.assertRaises(ValueError):
+            self.journal.claim_send("o1")
+        with self.assertRaises(ValueError):
+            self.journal.accept("o1", "venue-id")
+        with self.assertRaises(ValueError):
+            self.journal.record_fill("o1", self.fill)
+        with self.assertRaises(ValueError):
+            self.journal.finish("o1", "rejected")
+        self.assertIsNone(self.journal.fill_mid(self.fill.venue, self.fill.symbol, self.fill.trade_id))
+
+    def test_dispatch_before_ack_and_crash_before_dispatch_are_both_ambiguous(self):
+        self.journal.begin(*self.intent)
+        self.journal.claim_send("o1")
+        with self.assertRaises(ValueError):
+            self.journal.claim_send("o1")
+        with self.assertRaises(ValueError):
+            self.journal.abandon_unsent("o1")
+        self.journal.begin(*("o2", *self.intent[1:]))
+        self.restart()
+        for cid in ("o1", "o2"):
+            with self.assertRaises(ValueError):
+                self.journal.claim_send(cid)
+            with self.assertRaises(ValueError):
+                self.journal.abandon_unsent(cid)
+        self.journal.finish("o1", "rejected")
+        self.assertEqual(self.journal._unverified_orders(), {"o1", "o2"})
+
+    def test_received_ack_without_local_dispatch_witness_still_requires_venue_proof(self):
+        self.journal.begin(*self.intent)
+        self.journal.accept("o1", "external-order")
+        with self.assertRaises(ValueError):
+            self.journal.abandon_unsent("o1")
+        self.assertEqual(self.journal.active_orders()[0].exchange_id, "external-order")
+        self.assertEqual(self.journal._unverified_orders(), {"o1"})
