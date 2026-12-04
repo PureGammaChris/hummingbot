@@ -1,0 +1,99 @@
+import copy
+from decimal import Decimal as D
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+
+from pgmm.live_journal import LiveJournal
+from pgmm.recover import recover
+
+
+class StatementRecoveryTests(unittest.TestCase):
+    def setUp(self):
+        folder = TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.path = Path(folder.name) / "live.sqlite"
+        self.journal = LiveJournal(self.path)
+        self.addCleanup(self.journal.close)
+        self.assertTrue(self.journal.authorize_start())
+        self.journal.begin("m1", "A", "X-Y", "maker", "buy", D(2), D(100), 100)
+        self.journal.halt("crash after submission")
+        self.statement = {
+            "reference": "s1", "source": "test drop copy", "symbol": "X-Y",
+            "cutoff_ms": 150, "mark": "99",
+            "accounts": [
+                {"role": "maker", "venue": "A", "subaccount": "a", "open_client_ids": [],
+                 "base_delta": "0.99", "quote_cash_delta": "-99.01"},
+                {"role": "hedge", "venue": "B", "subaccount": "b", "open_client_ids": [],
+                 "base_delta": "0", "quote_cash_delta": "0"}],
+            "fills": [
+                {"client_id": "m1", "venue": "A", "subaccount": "a", "event_type": "trade",
+                 "exec_id": "t1", "side": "buy", "last_qty": "1", "last_px": "99",
+                 "base_fee": "0.01", "quote_fee": "0.01", "reference_mid": "100", "timestamp_ms": 120}],
+            "orders": [
+                {"client_id": "m1", "venue": "A", "subaccount": "a", "exchange_id": "ex1",
+                 "cum_qty": "1", "status": "cancelled"}],
+        }
+
+    def test_dry_run_then_commit_and_no_reference_reuse(self):
+        preview = recover(self.journal, self.statement)
+        self.assertFalse(preview["applied"])
+        self.assertEqual(self.journal.halt_reason(), "crash after submission")
+        self.assertEqual(self.journal.active_orders()[0].filled_quantity, D(0))
+        commit = recover(self.journal, self.statement, apply=True)
+        self.assertEqual(preview["sha256"], commit["sha256"])
+        self.assertIsNone(self.journal.halt_reason())
+        self.assertEqual(self.journal.get_order("m1").filled_quantity, D(1))
+        self.assertEqual(self.journal.snapshot("X-Y", D(99)).cash, D("-99.01"))
+        self.journal.halt("new incident")
+        with self.assertRaisesRegex(ValueError, "already applied"):
+            recover(self.journal, self.statement, apply=True)
+        self.assertEqual(self.journal.halt_reason(), "new incident")
+
+    def test_mismatch_rolls_back_even_when_net_cross_account_cash_matches(self):
+        self.statement["accounts"][0]["quote_cash_delta"] = "-99.02"
+        self.statement["accounts"][1]["quote_cash_delta"] = "0.01"
+        with self.assertRaisesRegex(ValueError, "balance deltas"):
+            recover(self.journal, self.statement, apply=True)
+        self.assertEqual(self.journal.active_orders()[0].status, "pending")
+        self.assertEqual(self.journal.snapshot("X-Y", D(99)).net_position, D(0))
+        self.assertIsNotNone(self.journal.halt_reason())
+
+    def test_incomplete_and_unsupported_statement_rejected(self):
+        for section, key, value in [
+            ("orders", "cum_qty", "0"), ("accounts", "open_client_ids", ["still-open"]),
+            ("fills", "event_type", "trade_cancel"), ("fills", "subaccount", "wrong"),
+            ("fills", "timestamp_ms", 200), ("fills", "last_qty", 1.0),
+        ]:
+            with self.subTest(key=key):
+                stmt = copy.deepcopy(self.statement)
+                stmt[section][0][key] = value
+                with self.assertRaises(ValueError):
+                    recover(self.journal, stmt, apply=True)
+                self.assertEqual(self.journal.active_orders()[0].filled_quantity, D(0))
+
+    def test_history_requires_one_grant_even_with_all_orders_closed(self):
+        self.assertFalse(self.journal.authorize_start())
+        recover(self.journal, self.statement, apply=True)
+        self.assertTrue(self.journal.authorize_start())
+        self.assertFalse(self.journal.authorize_start())
+        # Clean shutdown still requires fresh independent account snapshots.
+        stmt = dict(self.statement, reference="s2", cutoff_ms=160, fills=[], orders=[])
+        recover(self.journal, stmt)
+        self.assertFalse(self.journal.authorize_start())
+        recover(self.journal, stmt, apply=True)
+        self.journal.close()
+        self.journal = LiveJournal(self.path)
+        self.addCleanup(self.journal.close)
+        self.assertTrue(self.journal.authorize_start())
+        self.assertFalse(self.journal.authorize_start())
+
+    def test_new_halt_or_late_execution_invalidates_unused_authorization(self):
+        recover(self.journal, self.statement, apply=True)
+        self.journal.halt("new discrepancy")
+        self.assertFalse(self.journal.authorize_start())
+        stmt = dict(self.statement, reference="s2", cutoff_ms=160, fills=[], orders=[])
+        recover(self.journal, stmt, apply=True)
+        from pgmm.ledger import Fill
+        self.journal.record_fill("m1", Fill("A", "t2", "X-Y", "maker", "buy", D(1), D(100), D(99), D(0), 161))
+        self.assertFalse(self.journal.authorize_start())

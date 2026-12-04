@@ -143,6 +143,20 @@ class Ledger:
     @contextmanager
     def _writer(self):
         # Serialize read/compare/insert and the aggregate update across workers.
+        if self._db.in_transaction:
+            # Offline statement reconciliation wraps several normal lifecycle
+            # calls in one transaction. A nested operation cannot commit it.
+            self._db.execute("SAVEPOINT ledger_write")
+            try:
+                with localcontext() as ctx:
+                    ctx.prec = 96
+                    yield
+            except BaseException:
+                self._db.execute("ROLLBACK TO ledger_write")
+                raise
+            finally:
+                self._db.execute("RELEASE ledger_write")
+            return
         self._db.execute("BEGIN IMMEDIATE")
         with self._db, localcontext() as ctx:
             ctx.prec = 96

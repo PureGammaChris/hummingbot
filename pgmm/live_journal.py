@@ -1,0 +1,229 @@
+"""Persistent, single-owner execution journal for dedicated spot accounts."""
+
+import fcntl
+from dataclasses import dataclass
+from decimal import Decimal, localcontext
+from pathlib import Path
+
+from .ledger import DuplicateEventError, Fill, Ledger, Snapshot, _label, _number, _text, _timestamp
+
+
+@dataclass(frozen=True)
+class LiveOrder:
+    client_id: str
+    venue: str
+    symbol: str
+    role: str
+    side: str
+    quantity: Decimal
+    price: Decimal
+    created_ms: int
+    filled_quantity: Decimal
+    status: str
+    exchange_id: str | None
+
+    @property
+    def remaining(self) -> Decimal:
+        with localcontext() as ctx:
+            ctx.prec = 96
+            return self.quantity - self.filled_quantity
+
+
+class LiveJournal:
+    """Persist intent before sending once. An unresolved intent needs venue reconciliation.
+
+    gross_quantity tracks the venue's matched order size. Fill.quantity tracks the
+    actual inventory delta after any base-denominated fees. Fill.fee is its quote
+    equivalent. Matching progress and inventory/cash posting commit together.
+    """
+
+    def __init__(self, db_path: str | Path) -> None:
+        path = Path(db_path).resolve()
+        self._lease = open(path.with_name(path.name + ".lock"), "a+b")
+        try:
+            fcntl.flock(self._lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            self._lease.close()
+            raise RuntimeError("live journal already owned by another strategy process") from exc
+        try:
+            self._ledger = Ledger(path)
+            self._db = self._ledger._db
+            self._db.executescript("""
+                CREATE TABLE IF NOT EXISTS live_orders (
+                    client_id TEXT PRIMARY KEY, venue TEXT NOT NULL, symbol TEXT NOT NULL,
+                    role TEXT NOT NULL, side TEXT NOT NULL, quantity TEXT NOT NULL, price TEXT NOT NULL,
+                    created_ms INTEGER NOT NULL, filled_quantity TEXT NOT NULL, status TEXT NOT NULL,
+                    exchange_id TEXT, UNIQUE(venue, symbol, exchange_id)
+                );
+                CREATE TABLE IF NOT EXISTS live_matches (
+                    venue TEXT NOT NULL, symbol TEXT NOT NULL, trade_id TEXT NOT NULL,
+                    client_id TEXT NOT NULL, gross_quantity TEXT NOT NULL,
+                    PRIMARY KEY (venue, symbol, trade_id)
+                );
+                CREATE TABLE IF NOT EXISTS live_recoveries (
+                    reference TEXT PRIMARY KEY, sha256 TEXT NOT NULL, cutoff_ms INTEGER NOT NULL,
+                    prior_reason TEXT NOT NULL, statement TEXT NOT NULL, applied_utc TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS live_start_grant (
+                    singleton INTEGER PRIMARY KEY CHECK (singleton=1), statement_reference TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS live_halt (
+                    singleton INTEGER PRIMARY KEY CHECK (singleton=1), reason TEXT NOT NULL
+                );
+            """)
+        except BaseException:
+            self._lease.close()
+            raise
+
+    def close(self) -> None:
+        try:
+            self._ledger.close()
+        finally:
+            self._lease.close()
+
+    def snapshot(self, symbol: str, mark: Decimal) -> Snapshot:
+        return self._ledger.snapshot(symbol, mark)
+
+    def fill_mid(self, venue: str, symbol: str, trade_id: str) -> Decimal | None:
+        return self._ledger.fill_mid(venue, symbol, trade_id)
+
+    def _has_history(self) -> bool:
+        row = self._db.execute("""
+            SELECT EXISTS(SELECT 1 FROM live_orders) OR EXISTS(SELECT 1 FROM fills)
+                OR EXISTS(SELECT 1 FROM cash_events) OR EXISTS(SELECT 1 FROM ledger_totals)
+                OR EXISTS(SELECT 1 FROM live_recoveries)
+        """).fetchone()
+        return bool(row[0])
+
+    def authorize_start(self) -> bool:
+        """Call once per enabled startup. Only a pristine journal or one verified statement can admit it."""
+        with self._ledger._writer():
+            if self.halt_reason() or self.active_orders():
+                return False
+            grant = self._db.execute("DELETE FROM live_start_grant WHERE singleton=1")
+            return grant.rowcount == 1 or not self._has_history()
+
+    def _invalidate_start_grant(self) -> None:
+        self._db.execute("DELETE FROM live_start_grant")
+
+    def halt(self, reason: str) -> None:
+        with self._ledger._writer():
+            self._invalidate_start_grant()
+            self._db.execute("INSERT OR IGNORE INTO live_halt VALUES (1, ?)", (_label(reason, "reason"),))
+
+    def halt_reason(self) -> str | None:
+        row = self._db.execute("SELECT reason FROM live_halt WHERE singleton=1").fetchone()
+        return row[0] if row else None
+
+    @staticmethod
+    def _order(row: tuple) -> LiveOrder:
+        return LiveOrder(*row[:5], Decimal(row[5]), Decimal(row[6]), row[7], Decimal(row[8]), *row[9:])
+
+    def get_order(self, client_id: str) -> LiveOrder | None:
+        row = self._db.execute("SELECT * FROM live_orders WHERE client_id=?", (client_id,)).fetchone()
+        return self._order(row) if row else None
+
+    def _require_order(self, client_id: str) -> LiveOrder:
+        order = self.get_order(client_id)
+        if order is None:
+            raise ValueError(f"unknown client order {client_id}")
+        return order
+
+    def active_orders(self, symbol: str | None = None) -> list[LiveOrder]:
+        sql = "SELECT * FROM live_orders WHERE status IN ('pending','open')"
+        args = ()
+        if symbol is not None:
+            sql += " AND symbol=?"
+            args = (symbol,)
+        return [self._order(row) for row in self._db.execute(sql + " ORDER BY rowid", args)]
+
+    def begin(self, client_id: str, venue: str, symbol: str, role: str, side: str,
+              quantity: Decimal, price: Decimal, created_ms: int = 0) -> bool:
+        """True authorizes one initial send. False means the client ID is already journaled."""
+        for name, value in (("client_id", client_id), ("venue", venue), ("symbol", symbol)):
+            _label(value, name)
+        if role not in ("maker", "hedge") or side not in ("buy", "sell"):
+            raise ValueError("invalid order role or side")
+        quantity = _number(quantity, "quantity")
+        price = _number(price, "price")
+        if min(price, quantity) <= 0 or _timestamp(created_ms) is None:
+            raise ValueError("invalid order price, quantity or timestamp")
+        fields = (client_id, venue, symbol, role, side, _text(quantity), _text(price), created_ms)
+        with self._ledger._writer():
+            if self.halt_reason():
+                raise RuntimeError("live submission is halted")
+            prior = self._db.execute(
+                "SELECT client_id,venue,symbol,role,side,quantity,price,created_ms FROM live_orders WHERE client_id=?",
+                (client_id,),
+            ).fetchone()
+            if prior:
+                if prior != fields:
+                    raise DuplicateEventError(f"conflicting order intent {client_id}")
+                return False
+            self._invalidate_start_grant()
+            self._db.execute("INSERT INTO live_orders VALUES (?, ?, ?, ?, ?, ?, ?, ?, '0', 'pending', NULL)", fields)
+        return True
+
+    def accept(self, client_id: str, exchange_id: str) -> None:
+        _label(exchange_id, "exchange_id")
+        with self._ledger._writer():
+            order = self._require_order(client_id)
+            if order.exchange_id not in (None, exchange_id):
+                raise DuplicateEventError(f"conflicting exchange order ID for {client_id}")
+            if order.status == "rejected":
+                raise ValueError("rejected order received an acknowledgement")
+            status = "open" if order.status == "pending" else order.status
+            if status != order.status or exchange_id != order.exchange_id:
+                self._invalidate_start_grant()
+            self._db.execute("UPDATE live_orders SET exchange_id=?,status=? WHERE client_id=?",
+                             (exchange_id, status, client_id))
+
+    def record_fill(self, client_id: str, fill: Fill, gross_quantity: Decimal | None = None) -> bool:
+        gross = _number(fill.quantity if gross_quantity is None else gross_quantity, "gross quantity")
+        if gross <= 0:
+            raise ValueError("gross fill quantity must be positive")
+        with self._ledger._writer():
+            order = self._require_order(client_id)
+            if (fill.venue, fill.symbol, fill.side, fill.role) != (order.venue, order.symbol, order.side, order.role):
+                raise ValueError("execution does not match journaled order")
+            key = (fill.venue, fill.symbol, fill.trade_id)
+            prior = self._db.execute(
+                "SELECT client_id,gross_quantity FROM live_matches WHERE venue=? AND symbol=? AND trade_id=?", key
+            ).fetchone()
+            if prior and prior != (client_id, _text(gross)):
+                raise DuplicateEventError(f"conflicting order or gross quantity for execution {key}")
+            booked = self._ledger._record_fill_in_transaction(fill)
+            if booked == bool(prior):
+                raise RuntimeError("ledger execution and order journal disagree")
+            if prior:
+                return False
+            cumulative = order.filled_quantity + gross
+            if cumulative > order.quantity:
+                raise ValueError("venue gross fills exceed the original order")
+            if order.status == "rejected":
+                raise ValueError("execution received after definitive rejection")
+            self._invalidate_start_grant()
+            self._db.execute("INSERT INTO live_matches VALUES (?, ?, ?, ?, ?)", (*key, client_id, _text(gross)))
+            status = "filled" if cumulative == order.quantity else order.status
+            if status == "pending":
+                status = "open"
+            self._db.execute("UPDATE live_orders SET filled_quantity=?, status=? WHERE client_id=?",
+                             (_text(cumulative), status, client_id))
+        return True
+
+    def finish(self, client_id: str, status: str) -> None:
+        """Only an authoritative venue event can close a pending or open intent."""
+        if status not in ("filled", "cancelled", "rejected"):
+            raise ValueError("unsupported terminal order state")
+        with self._ledger._writer():
+            order = self._require_order(client_id)
+            if order.status == status:
+                return
+            if order.status not in ("open", "pending"):
+                raise ValueError(f"conflicting terminal status for {client_id}")
+            if status == "filled" and order.filled_quantity != order.quantity:
+                raise ValueError("completion precedes all matching receipts")
+            if status == "rejected" and order.filled_quantity:
+                raise ValueError("partially filled order cannot be rejected")
+            self._invalidate_start_grant()
+            self._db.execute("UPDATE live_orders SET status=? WHERE client_id=?", (status, client_id))
