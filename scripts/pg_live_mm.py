@@ -24,7 +24,7 @@ from pgmm.live_fill_time import native_execution_time_ms
 from pgmm.live_health import LiveHealth
 from pgmm.live_terminal import confirm_clear_open_orders, confirmed_cancel_quantity
 from pgmm.live_hedge import plan_child
-from pgmm.live_hedge_policy import LiveHedgeRetention, cap_target, hedge_target
+from pgmm.live_hedge_policy import LiveHedgeRetention, cap_target, hedge_target, maker_capacity
 from pgmm.live_journal import LiveJournal
 from pgmm.live_topology import state_directory, validate_pair, validate_session
 from pgmm.quotes import BookSnapshot, QuoteConfig, make_quotes
@@ -257,6 +257,26 @@ class PGLiveMM(StrategyV2Base):
         self._submit_tasks.add(task)
         task.add_done_callback(self._submit_tasks.discard)
 
+    def _dispatch_price_is_valid(self, role, side, quantity, price):
+        # Feeds may reprice between reserving a client ID and running the connector coroutine.
+        now_ms = int(self.current_timestamp * 1000)
+        maker = self._book(self._maker, now_ms)
+        hedge = self._book(self._hedge, now_ms)
+        if maker is None or hedge is None:
+            return False
+        if role == "maker":
+            target = self._maker_targets(maker, hedge, self._net, now_ms).get(side)
+            if target is None:
+                return False
+            size, limit = target
+            return quantity <= size and (price <= limit if side == "buy" else price >= limit)
+
+        # The hedge is a marketable limit. Recompute the executable price for
+        # exactly this reserved quantity, including depth, slippage and funding.
+        exposure = -quantity if side == "buy" else quantity
+        child = self._plan_hedge(exposure, hedge)
+        return child is not None and child.quantity == quantity and child.limit_price == price
+
     async def _send_intent(self, venue, cid, role, side, trade, kind, quantity, price, deadline):
         # Another execution can arrive after we reserve the ID but before the
         # connector coroutine is dispatched. Reject an unsent obsolete intent locally.
@@ -272,10 +292,13 @@ class PGLiveMM(StrategyV2Base):
                 blocked = blocked or self._unconfirmed_hedges or not self._reduces_exposure(side, quantity, allowed)
             else:
                 _, requested = self._hedge_target(active, int(self.current_timestamp * 1000))
+                reserved = sum((o.remaining for o in active if o.role == "maker" and o.side == side), D(0))
                 blocked = (blocked or self._health.drain_requested or self._terminal_tasks or self._cancelled_at
-                           or requested or self._unconfirmed_hedges or any(o.role == "hedge" for o in active))
+                           or requested or self._unconfirmed_hedges or any(o.role == "hedge" for o in active)
+                           or reserved > self._maker_capacity(side, self._net))
             if (blocked or time.monotonic() > deadline or not all(v.ready for v in self.connectors.values())
-                    or self._audit is not None and not self._audit.allows()):
+                    or self._audit is not None and not self._audit.allows()
+                    or not self._dispatch_price_is_valid(role, side, quantity, price)):
                 self._journal.abandon_unsent(cid)
                 self.stop_tracking_limit_order(self._market_trading_pair_tuple(venue.name, self._pair), cid)
                 self._owned_ids.discard(cid)
@@ -285,6 +308,17 @@ class PGLiveMM(StrategyV2Base):
                                       amount=quantity, order_type=kind, price=price)
         except Exception as error:
             self._halt(f"ambiguous connector failure {venue.name} {cid}: {error}")
+
+    def _maker_capacity(self, side, net):
+        cfg = self.config
+        venue = self.connectors[self._maker]
+        limit = cfg.max_net_base
+        if cfg.hedge_retention and abs(net) > cfg.hedge_dust_base:
+            limit = cfg.hedge_retention.internal_limit
+        return maker_capacity(side=side, net=net, net_limit=limit,
+                              maker_deviation=venue.get_balance(self._base) - cfg.maker_target_base,
+                              maker_limit=cfg.max_maker_deviation, fee_bps=cfg.maker_fee_bps,
+                              lot_size=venue.trading_rules[self._pair].min_base_amount_increment)
 
     def _maker_targets(self, book, external, net, now_ms):
         cfg = self.config
@@ -299,14 +333,11 @@ class PGLiveMM(StrategyV2Base):
         sigma = max(model.volatility, self._volatility.estimate() or D(0))
         for q in make_quotes(book, venue.get_balance(self._base), now_ms, model, volatility=sigma):
             buy = q.side == "buy"
-            signed = q.quantity if buy else -q.quantity
-            if abs(net + signed) > cfg.max_net_base:
+            quantity = min(q.quantity, self._maker_capacity(q.side, net))
+            if quantity <= 0 or quantity < model.min_quantity:
                 continue
-            if (cfg.hedge_retention and abs(net) > cfg.hedge_dust_base
-                    and abs(net + signed) > cfg.hedge_retention.internal_limit):
-                continue  # Keep retained inventory quotes inside the internal budget.
-            offset = self._plan_hedge(signed, external)
-            if not offset or offset.quantity < q.quantity:
+            offset = self._plan_hedge(quantity if buy else -quantity, external)
+            if not offset or offset.quantity < quantity:
                 continue
             # Bound economics at the hedge limit with both fee legs and minimum edge.
             edge, maker_fee, taker_fee = cfg.min_edge_bps/BPS, cfg.maker_fee_bps/BPS, cfg.hedge_fee_bps/BPS
@@ -316,8 +347,8 @@ class PGLiveMM(StrategyV2Base):
             else:
                 bound = offset.limit_price * (1 + taker_fee + edge) / (1 - maker_fee)
                 price = (max(q.price, bound) / model.tick_size).to_integral_value(rounding=ROUND_CEILING) * model.tick_size
-            if price > 0 and model.min_notional <= price*q.quantity <= cfg.max_order_notional:
-                targets[q.side] = (q.quantity, price)
+            if price > 0 and model.min_notional <= price * quantity <= cfg.max_order_notional:
+                targets[q.side] = (quantity, price)
         return targets
 
     def _cancel(self, order, now_ms):

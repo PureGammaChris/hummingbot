@@ -16,6 +16,7 @@ from urllib.parse import urlsplit
 from hummingbot.client.settings import AllConnectorSettings
 from hummingbot.core.data_type.common import OrderType
 from hummingbot.core.data_type.in_flight_order import OrderState, OrderUpdate, TradeUpdate
+from hummingbot.core.data_type.order_book_row import OrderBookRow
 from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee, TokenAmount
 from hummingbot.core.event.events import MarketEvent, SellOrderCompletedEvent
 
@@ -167,9 +168,47 @@ async def invalidated_before_dispatch(adapter, settings):
         assert rig.strategy._journal.halt_reason()
 
 
+def replace_book(venue, bid, ask):
+    book = venue.get_order_book(PAIR)
+    seq = max(book.snapshot_uid, book.last_diff_uid) + 1
+    book.apply_snapshot([OrderBookRow(bid, 4, seq)], [OrderBookRow(ask, 4, seq)], seq)
+
+
+async def repriced_before_dispatch(adapter, settings):
+    async with session(adapter, settings, defer_first_quotes=True) as rig:
+        tick(rig.strategy, 101, update_books=True)
+        old_bid, = [order for order in rig.strategy._journal.active_orders() if order.side == "buy"]
+        # The native hedge feed moves after order-ID reservation but before connector handoff.
+        replace_book(rig.hedge, 1899.90, 1900.10)
+        await settle()
+        assert rig.strategy._journal.get_order(old_bid.client_id).status == "rejected"
+        assert not any(row["newClientOrderId"] == old_bid.client_id for row in rig.wire.maker)
+        assert [row["side"] for row in rig.wire.maker] == ["SELL"]
+        tick(rig.strategy, 102)
+        await settle()
+        new_bid, = [row for row in rig.wire.maker if row["side"] == "BUY"]
+        assert D(new_bid["price"]) < D("1899.90") < old_bid.price
+
+    async with session(adapter, settings) as rig:
+        sell, buy = rig.maker_id("SELL"), rig.maker_id("BUY")
+        await complete(rig.maker, sell, 101)
+        rig.maker.terminal_matches[buy] = D(0)
+        await rig.step(102)  # Verify withdrawal of the outstanding maker bid.
+        tick(rig.strategy, 103, update_books=True)
+        old_child, = [order for order in rig.strategy._journal.active_orders() if order.role == "hedge"]
+        replace_book(rig.hedge, 2099.90, 2100.10)
+        await settle()
+        assert rig.strategy._journal.get_order(old_child.client_id).status == "rejected"
+        rig.assert_hedges([])
+        tick(rig.strategy, 104)
+        await settle()
+        rig.assert_hedges([("buy", old_child.quantity)])
+        assert D(rig.wire.hedge[0]["price"]) == D("2100.10") > old_child.price
+
+
 async def partial_and_opposite_fill(adapter, settings):
     # Near the long maker limit, the buy order is .003 and the sell order .010.
-    async with session(adapter, settings, target=".703") as rig:
+    async with session(adapter, settings, target=".70301") as rig:
         sell, buy = rig.maker_id("SELL"), rig.maker_id("BUY")
         assert {row["side"]: D(row["quantity"]) for row in rig.wire.maker} == {"BUY": D(".003"), "SELL": D(".010")}
         stream_match(rig.maker, sell, D(".008"), "maker-sell-1")
@@ -202,7 +241,7 @@ async def partial_and_opposite_fill(adapter, settings):
 
 
 async def zero_dust_fee_reserve(adapter, settings):
-    async with session(adapter, dict(settings, hedge_dust_base="0"), target=".703") as rig:
+    async with session(adapter, dict(settings, hedge_dust_base="0"), target=".70301") as rig:
         sell, buy = rig.maker_id("SELL"), rig.maker_id("BUY")
         stream_match(rig.maker, sell, D(".008"), "zero-dust")
         rig.maker.terminal_matches = {sell: D(".008"), buy: D(0)}
@@ -308,6 +347,7 @@ async def main():
         async with session(adapter, settings, has_open_orders=True) as rig:
             assert rig.strategy._journal.halt_reason() and not rig.wire.maker and not rig.wire.hedge
         await invalidated_before_dispatch(adapter, settings)
+        await repriced_before_dispatch(adapter, settings)
         await partial_and_opposite_fill(adapter, settings)
         await zero_dust_fee_reserve(adapter, settings)
         await resize_open_child(adapter, settings)

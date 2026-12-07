@@ -1,7 +1,7 @@
 """Optional retention policy for confirmed live inventory, in signed base units."""
 
 from dataclasses import dataclass
-from decimal import Decimal
+from decimal import ROUND_FLOOR, Decimal, localcontext
 
 from .hedge import Exposure
 
@@ -62,3 +62,26 @@ def cap_target(target, allowed):
     if target * allowed <= 0:
         return ZERO
     return min(abs(target), abs(allowed)).copy_sign(target)
+
+
+def maker_capacity(*, side, net, net_limit, maker_deviation, maker_limit, fee_bps, lot_size):
+    """Maximum total gross maker size on one side, including its open orders.
+
+    A sell charged in base and a buy rebated in base can change inventory by
+    more than the matched size. The buffer applies to each gross lot.
+    """
+    if side not in ("buy", "sell"):
+        raise ValueError("unknown maker side")
+    if not all(isinstance(v, Decimal) and v.is_finite()
+               for v in (net, net_limit, maker_deviation, maker_limit, fee_bps, lot_size)):
+        raise ValueError("invalid maker capacity input")
+    if min(net_limit, maker_limit, fee_bps) < ZERO or lot_size <= ZERO:
+        raise ValueError("invalid maker limits or lot")
+    with localcontext() as ctx:
+        ctx.prec = 96
+        ctx.rounding = ROUND_FLOOR
+        sign = ONE if side == "buy" else -ONE
+        room = min(net_limit - sign * net, maker_limit - sign * maker_deviation)
+        base_per_lot = lot_size * (ONE + fee_bps / 10000)
+        lots = (max(ZERO, room) / base_per_lot).to_integral_value()
+        return lots * lot_size

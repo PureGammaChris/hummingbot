@@ -3,9 +3,10 @@
 import asyncio
 from decimal import Decimal as D
 
+from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee, TokenAmount
 from hummingbot.core.web_assistant.connections.connections_factory import ConnectionsFactory
-from live_smoke import complete, load_strategy
-from private_gateway_smoke import session
+from live_smoke import complete, load_strategy, settle, tick
+from private_gateway_smoke import session, stream_match
 
 
 async def exercise(adapter, settings, mode):
@@ -39,9 +40,38 @@ async def exercise(adapter, settings, mode):
         assert not rig.strategy._fault
 
 
+async def fee_bounded_inventory(adapter, settings):
+    async with session(adapter, settings | {"max_net_base": ".01"}) as rig:
+        assert all(D(o["quantity"]) == D(".009") for o in rig.wire.maker)
+        sell = rig.maker_id("SELL")
+        base_fee = AddedToCostTradeFee(flat_fees=[TokenAmount("ETH", D(".000009"))])
+        stream_match(rig.maker, sell, D(".009"), "sell-with-base-fee", fee=base_fee)
+        assert rig.snapshot().net_position == D("-.009009")
+        assert abs(rig.snapshot().net_position) <= rig.strategy.config.max_net_base
+
+
+async def local_limit_before_dispatch(adapter, settings):
+    params = settings | {"max_maker_deviation": ".01001"}
+    async with session(adapter, params, defer_first_quotes=True) as rig:
+        tick(rig.strategy, 101, update_books=True)
+        queued = rig.strategy._journal.active_orders()
+        assert len(queued) == 2 and all(o.quantity == D(".01") for o in queued)
+        # The connector publishes a wallet adjustment between reservation and send.
+        rig.maker._account_balances["ETH"] += D(".0001")
+        await settle()
+        assert [row["side"] for row in rig.wire.maker] == ["SELL"]
+        bid = next(o for o in queued if o.side == "buy")
+        assert rig.strategy._journal.get_order(bid.client_id).status == "rejected"
+        await rig.step(102)
+        assert [(r["side"], D(r["quantity"])) for r in rig.wire.maker] == [("SELL", D(".01")), ("BUY", D(".009"))]
+        assert not rig.strategy._fault
+
+
 async def main():
     adapter, settings = load_strategy()
     try:
+        await fee_bounded_inventory(adapter, settings)
+        await local_limit_before_dispatch(adapter, settings)
         for mode in ("partial", "timeout", "drain"):
             await exercise(adapter, settings, mode)
     finally:
