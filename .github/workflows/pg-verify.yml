@@ -46,6 +46,7 @@ jobs:
           "$RUNNER_TEMP/pgmm-venv/bin/pip" install --no-index pg-project/dist/*.whl
           cd "$RUNNER_TEMP"
           pgmm-venv/bin/python -m pgmm replay
+      - run: python pg-project/integration/check_private_compose.py
       - run: make -C pg-project container-check
 
   hummingbot:
@@ -56,17 +57,3 @@ jobs:
         with:
           persist-credentials: false
       - run: make -C pg-project hummingbot-check
-
-  pr-title:
-    name: PR title
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
-    steps:
-      - name: Check conventional PR title
-        env:
-          TITLE: ${{ github.event.pull_request.title }}
-        run: |
-          if ! [[ "$TITLE" =~ ^(feat|fix|docs|test|refactor|perf|build|ci|chore|revert)(\([[:alnum:]_.-]+\))?!?:[[:space:]].+ ]]; then
-            echo 'Use a title such as feat(quotes): apply inventory skew'
-            exit 1
-          fi

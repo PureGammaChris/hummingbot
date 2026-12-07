@@ -1,0 +1,22 @@
+name: PG PR title
+
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+
+permissions:
+  contents: read
+
+jobs:
+  pr-title:
+    name: PR title
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check conventional PR title
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          if ! [[ "$TITLE" =~ ^(feat|fix|docs|test|refactor|perf|build|ci|chore|revert)(\([[:alnum:]_.-]+\))?!?:[[:space:]].+ ]]; then
+            echo 'Use a title such as feat(quotes): apply inventory skew'
+            exit 1
+          fi

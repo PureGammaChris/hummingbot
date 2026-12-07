@@ -5,7 +5,7 @@
 ## UAT 部署
 
 1. 从被测 Git 提交检出完整源码。在 Hummingbot v2.18.0 的固定运行时中安装两条 UAT 腿的内部连接器及所需 FIX 引擎，以公司镜像仓库的 **digest** 标识最终镜像。确认场所标识、原生 post-only 行为、唯一订单标识、执行回报以及撤单最终累计量的查询均可用。[私有连接器契约](private-connector.md)
-2. 由内网部署系统设置绝对路径 `PG_PRIVATE_ROOT`，为同一个专用子账户和交易对只分配一个活动实例及一个持久化数据卷。准备其中的 `conf/`、`data/`、`logs/`、`certs/`。在 Hummingbot 客户端初始化私有配置及两个连接器的加密凭据。把配置密码文件交给部署系统，通过 `PG_HB_PASSWORD_FILE` 指定路径。挂载的 `conf/scripts/pg_live_mm.yml` 在 UAT 使用 [双场所 UAT 样例](../examples/private-uat.yml)。Compose 的 `PG_EXECUTION_ENVIRONMENT` 默认值为 `uat`。部署环境、策略配置和双腿驱动的实际会话环境必须一致。修改连接器、交易对、费用、资金、敞口、亏损和时间限额；UAT 操作员在账户和通路确认后启用该配置。
+2. 由内网部署系统设置绝对路径 `PG_PRIVATE_ROOT`，为同一个专用子账户和交易对只分配一个活动实例及一个持久化数据卷。准备其中的 `conf/`、`data/`、`logs/`、`certs/`。Compose 要求代码、策略配置及 journal 目录预先存在；挂载路径写错时会在创建 worker 时失败，以免生成新的空数据目录。重启前仍须核对已存在的目录确实属于该账户，首次部署才使用新建的空 journal 目录。在 Hummingbot 客户端初始化私有配置及两个连接器的加密凭据。把配置密码文件交给部署系统，通过 `PG_HB_PASSWORD_FILE` 指定路径。挂载的 `conf/scripts/pg_live_mm.yml` 在 UAT 使用 [双场所 UAT 样例](../examples/private-uat.yml)。Compose 的 `PG_EXECUTION_ENVIRONMENT` 默认值为 `uat`。部署环境、策略配置和双腿驱动的实际会话环境必须一致。修改连接器、交易对、费用、资金、敞口、亏损和时间限额；UAT 操作员在账户和通路确认后启用该配置。
 3. 设置 `PG_HB_IMAGE` 为已检查的私有镜像摘要，配置内网 DNS、VPN、场所 IP 白名单和必要的出口规则。将真实的 UAT 驱动注册名分别设置为 `PG_MAKER_CONNECTOR` 和 `PG_HEDGE_CONNECTOR`。标准 Compose 使用 bridge 网络，无对外监听端口。网络接入由内网平台提供。运行以下命令，前两步只解析部署或检查已安装连接器，最后一步会以真实连接器协议启动订单流。UAT 必须使用场所确认的 UAT 会话、账户与端点。
 
 ```sh

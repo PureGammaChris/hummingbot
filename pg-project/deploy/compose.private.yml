@@ -1,5 +1,11 @@
 # For independent account snapshots, layer compose.audit.yml as described in ../docs/account-audit.md.
 name: pg-humming-amm
+# Missing code, configuration or journal mounts must fail before worker startup.
+x-required-bind: &required-bind
+  type: bind
+  bind:
+    create_host_path: false
+
 services:
   worker:
     image: ${PG_HB_IMAGE:?set the digest-pinned internal Hummingbot image}
@@ -13,11 +19,24 @@ services:
     secrets:
       - hb_config_password
     volumes:
-      - ../../pgmm:/home/hummingbot/pgmm:ro
-      - ../../scripts/pg_live_mm.py:/home/hummingbot/scripts/pg_live_mm.py:ro
-      - ../ops:/pg-ops:ro
-      - ${PG_PRIVATE_ROOT:?set an absolute private runtime directory}/conf:/home/hummingbot/conf
-      - ${PG_PRIVATE_ROOT}/data:/home/hummingbot/data
+      - <<: *required-bind
+        source: ../../pgmm
+        target: /home/hummingbot/pgmm
+        read_only: true
+      - <<: *required-bind
+        source: ../../scripts/pg_live_mm.py
+        target: /home/hummingbot/scripts/pg_live_mm.py
+        read_only: true
+      - <<: *required-bind
+        source: ../ops
+        target: /pg-ops
+        read_only: true
+      - <<: *required-bind
+        source: ${PG_PRIVATE_ROOT:?set an absolute private runtime directory}/conf
+        target: /home/hummingbot/conf
+      - <<: *required-bind
+        source: ${PG_PRIVATE_ROOT}/data
+        target: /home/hummingbot/data
       - ${PG_PRIVATE_ROOT}/logs:/home/hummingbot/logs
       - ${PG_PRIVATE_ROOT}/certs:/home/hummingbot/certs:ro
     logging:
