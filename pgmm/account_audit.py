@@ -102,7 +102,7 @@ def _initialize(db, cursor, scope, symbol, cutoff):
     # that can stand in for historical receipts with unproven execution times.
     row = db.execute("""
         SELECT b.fill_rowid,b.cutoff_ms,r.statement FROM live_audit_baselines b
-        JOIN live_recoveries r ON r.reference=b.reference ORDER BY b.cutoff_ms DESC LIMIT 1
+        JOIN live_recoveries r ON r.reference=b.reference WHERE b.scope_verified=1 ORDER BY b.cutoff_ms DESC LIMIT 1
     """).fetchone()
     if row:
         last_row, baseline, raw = row

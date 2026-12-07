@@ -70,7 +70,8 @@ class LiveJournal:
                     timestamp_ms INTEGER NOT NULL, PRIMARY KEY (venue,symbol,trade_id)
                 );
                 CREATE TABLE IF NOT EXISTS live_audit_baselines (
-                    reference TEXT PRIMARY KEY, cutoff_ms INTEGER NOT NULL, fill_rowid INTEGER NOT NULL
+                    reference TEXT PRIMARY KEY, cutoff_ms INTEGER NOT NULL, fill_rowid INTEGER NOT NULL,
+                    scope_verified INTEGER NOT NULL DEFAULT 0
                 );
                 CREATE TABLE IF NOT EXISTS live_unsent (
                     client_id TEXT PRIMARY KEY
@@ -89,6 +90,12 @@ class LiveJournal:
                     singleton INTEGER PRIMARY KEY CHECK (singleton=1), reason TEXT NOT NULL
                 );
             """)
+            columns = {row[1] for row in self._db.execute("PRAGMA table_info(live_audit_baselines)")}
+            if "scope_verified" not in columns:
+                # Older checkpoints only checked the requested pair but advanced a
+                # global fill cursor. Preserve history until a fresh reconciliation
+                # verifies every included execution belongs to these live accounts.
+                self._db.execute("ALTER TABLE live_audit_baselines ADD COLUMN scope_verified INTEGER NOT NULL DEFAULT 0")
         except BaseException:
             self._lease.close()
             raise
@@ -141,6 +148,7 @@ class LiveJournal:
             grant = self._db.execute("""
                 SELECT r.cutoff_ms FROM live_start_grant AS g
                 JOIN live_recoveries AS r ON r.reference = g.statement_reference
+                JOIN live_audit_baselines AS b ON b.reference=r.reference AND b.scope_verified=1
                 WHERE g.singleton=1
             """).fetchone()
             self._invalidate_start_grant()

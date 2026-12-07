@@ -184,3 +184,63 @@ class StatementRecoveryTests(unittest.TestCase):
                             status="rejected", cum_qty="0")
         with self.assertRaisesRegex(ValueError, "locally abandoned"):
             recover(self.journal, dict(stmt, reference="s3", cutoff_ms=190, orders=[false_report]), apply=True)
+
+    def test_inconsistent_account_evidence_cannot_issue_grant(self):
+        for field, value in (("cutoff_ms", 149), ("unconverted_fees", [{"asset": "KCS", "amount": "0.1"}])):
+            with self.subTest(field=field):
+                stmt = copy.deepcopy(self.statement)
+                stmt["accounts"][1][field] = value
+                with self.assertRaises(ValueError):
+                    recover(self.journal, stmt, apply=True)
+                self.assertFalse(self.journal.authorize_start())
+                self.assertIsNone(self.journal.fill_mid("A", "X-Y", "t1"))
+        for row in self.statement["accounts"]:
+            row.update(cutoff_ms=150, unconverted_fees=[])
+        recover(self.journal, self.statement, apply=True)
+        self.assertTrue(self.journal.authorize_start())
+
+    def test_report_reconciles_trading_cash_separately_from_nontrade_postings(self):
+        self.journal._ledger.record_cash("X-Y", "external-service-income", "service_income", D("3"), 110)
+        self.journal._ledger.record_cash("X-Y", "borrow-charge", "borrowing", D("0.25"), 111)
+        recover(self.journal, self.statement, apply=True)
+        self.assertEqual(self.journal.snapshot("X-Y", D(99)).cash, D("-96.26"))
+
+    def test_recovery_cannot_advance_past_unattributed_or_foreign_receipts(self):
+        from pgmm.ledger import Fill
+        # Standalone ledger shares the fill schema. Its execution has no live
+        # order and must never become part of a trusted live checkpoint.
+        self.journal._ledger.record_fill(Fill("A", "other", "OTHER-Y", "maker", "buy",
+                                               D(1), D(99), D(99), D(0), 125))
+        with self.assertRaisesRegex(ValueError, "attribution"):
+            recover(self.journal, self.statement, apply=True)
+        self.assertFalse(self.journal.authorize_start())
+        self.assertIsNone(self.journal.fill_mid("A", "X-Y", "t1"))
+
+    def test_delayed_callback_can_be_reconciled_at_earlier_native_cutoff(self):
+        from pgmm.ledger import Fill
+        # Legacy receipt arrived after the cutoff. A matching authoritative
+        # execution report establishes that it was executed before that cutoff.
+        self.journal.record_fill("m1", Fill("A", "t1", "X-Y", "maker", "buy", D(".99"), D(99),
+                                            D(100), D("1"), 170), gross_quantity=D(1))
+        with self.assertRaises(ValueError):
+            recover(self.journal, dict(self.statement, fills=[]), apply=True)
+        recover(self.journal, self.statement, apply=True)
+        self.assertEqual(self.journal.fill_timestamp_ms("A", "X-Y", "t1"), 170)
+        self.assertEqual(self.journal.native_execution_ms("A", "X-Y", "t1"), 120)
+
+    def test_upgrade_requires_fresh_verification_before_using_old_global_cursor(self):
+        import sqlite3
+        recover(self.journal, self.statement, apply=True)
+        self.journal.close()
+        with sqlite3.connect(self.path) as db:
+            db.execute("ALTER TABLE live_audit_baselines RENAME TO prior_schema")
+            db.execute("""CREATE TABLE live_audit_baselines (
+                reference TEXT PRIMARY KEY, cutoff_ms INTEGER NOT NULL, fill_rowid INTEGER NOT NULL)""")
+            db.execute("""INSERT INTO live_audit_baselines SELECT reference,cutoff_ms,fill_rowid FROM prior_schema""")
+            db.execute("DROP TABLE prior_schema")
+        self.journal = LiveJournal(self.path)
+        self.addCleanup(self.journal.close)
+        self.assertFalse(self.journal.authorize_start())
+        recover(self.journal, dict(self.statement, reference="v2", cutoff_ms=160, fills=[], orders=[]), apply=True)
+        self.assertTrue(self.journal.authorize_start())
+        self.assertEqual(self.journal.snapshot("X-Y", D(99)).cash, D("-99.01"))

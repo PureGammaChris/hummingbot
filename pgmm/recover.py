@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 
-from .ledger import Fill, _label, _timestamp
+from .ledger import Fill, _label, _timestamp, reconcile_snapshot
 from .live_journal import LiveJournal
 
 
@@ -30,6 +30,32 @@ def _rows(statement: dict, key: str) -> list:
     if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
         raise ValueError(f"{key} must be an array of records")
     return rows
+
+
+def _execution_cash(db, symbol, accounts, cutoff):
+    """Validate all receipts covered by the checkpoint's global row high-water."""
+    cash = {"maker": Decimal(0), "hedge": Decimal(0)}
+    rows = db.execute("""
+        SELECT f.role,f.side,f.quantity,f.price,f.fee,f.symbol,f.venue,
+               o.role,o.side,o.symbol,o.venue,COALESCE(t.timestamp_ms,f.timestamp_ms)
+        FROM fills f LEFT JOIN live_matches m USING(venue,symbol,trade_id)
+        LEFT JOIN live_orders o ON o.client_id=m.client_id
+        LEFT JOIN live_execution_times t ON (t.venue,t.symbol,t.trade_id)=(f.venue,f.symbol,f.trade_id)
+    """)
+    for role, side, qty, px, fee, pair, venue, order_role, order_side, order_pair, order_venue, ts in rows:
+        if (role not in accounts or pair != symbol or accounts[role][0] != venue
+                or (role, side, pair, venue) != (order_role, order_side, order_pair, order_venue)):
+            raise ValueError("execution has no matching dedicated order attribution")
+        if ts is not None and ts > cutoff:
+            raise ValueError("statement precedes an existing receipt")
+        signed = Decimal(qty) if side == "buy" else -Decimal(qty)
+        cash[role] -= signed * Decimal(px) + Decimal(fee)
+    if db.execute("""
+        SELECT 1 FROM live_matches m LEFT JOIN fills f USING(venue,symbol,trade_id)
+        WHERE f.trade_id IS NULL LIMIT 1
+    """).fetchone():
+        raise ValueError("order match missing its execution receipt")
+    return cash
 
 
 def recover(journal: LiveJournal, statement: dict, *, apply: bool = False) -> dict:
@@ -83,6 +109,12 @@ def recover(journal: LiveJournal, statement: dict, *, apply: bool = False) -> di
     expected_cash = {}
     expected_base = {}
     for row in account_rows:
+        # Older recovery exports use the top-level common cutoff only.
+        account_cutoff = row.get("cutoff_ms", cutoff)
+        if type(account_cutoff) is not int or account_cutoff != cutoff:
+            raise ValueError("account cutoffs differ")
+        if row.get("unconverted_fees", []) != []:
+            raise ValueError("account statement contains unconverted or unknown fees")
         if row["open_client_ids"] != []:
             raise ValueError("both venue snapshots must confirm no open orders")
         expected_base[row["role"]] = _amount(row, "base_delta")
@@ -104,11 +136,6 @@ def recover(journal: LiveJournal, statement: dict, *, apply: bool = False) -> di
             latest_creation = db.execute("SELECT MAX(created_ms) FROM live_orders").fetchone()[0]
             if latest_creation is not None and cutoff < latest_creation:
                 raise ValueError("statement precedes a known order")
-            latest_fill = db.execute("SELECT MAX(timestamp_ms) FROM fills").fetchone()[0]
-            latest_native = db.execute("SELECT MAX(timestamp_ms) FROM live_execution_times").fetchone()[0]
-            if any(ts is not None and ts > cutoff for ts in (latest_native, latest_fill)):
-                raise ValueError("statement precedes an existing receipt")
-
             touched = set()
             for row in _rows(statement, "fills"):
                 order = journal._require_order(row["client_id"])
@@ -157,21 +184,20 @@ def recover(journal: LiveJournal, statement: dict, *, apply: bool = False) -> di
                 ((client_id, reference) for client_id in confirmed),
             )
 
-            cash = {"maker": Decimal(0), "hedge": Decimal(0)}
-            for role, side, quantity, price, fee in db.execute(
-                "SELECT role,side,quantity,price,fee FROM fills WHERE symbol=?", (symbol,)
-            ):
-                signed = Decimal(quantity) if side == "buy" else -Decimal(quantity)
-                cash[role] -= signed * Decimal(price) + Decimal(fee)
-            check = journal._ledger.reconcile(symbol, mark, expected_base["maker"], expected_base["hedge"],
-                                               expected_cash=sum(expected_cash.values()))
+            cash = _execution_cash(db, symbol, accounts, cutoff)
+            snapshot = journal.snapshot(symbol, mark)
+            # Venue trading cash deltas exclude all separately posted non-trade income and costs.
+            nontrade_cash = snapshot.funding + snapshot.service_income - snapshot.borrowing - snapshot.operating
+            check = reconcile_snapshot(snapshot, expected_base["maker"], expected_base["hedge"],
+                                       expected_cash=sum(expected_cash.values()) + nontrade_cash)
             if not check.ok or cash != expected_cash:
                 raise ValueError("independent base or quote balance deltas do not reconcile exactly")
             db.execute("INSERT INTO live_recoveries VALUES (?, ?, ?, ?, ?, ?)",
                        (reference, digest, cutoff, reason or "pre-start reconciliation", canonical,
                         datetime.now(timezone.utc).isoformat()))
             highwater = db.execute("SELECT COALESCE(MAX(rowid),0) FROM fills").fetchone()[0]
-            db.execute("INSERT INTO live_audit_baselines VALUES (?,?,?)", (reference, cutoff, highwater))
+            db.execute("""INSERT INTO live_audit_baselines (reference,cutoff_ms,fill_rowid,scope_verified)
+                          VALUES (?,?,?,1)""", (reference, cutoff, highwater))
             db.execute("DELETE FROM live_halt")
             db.execute("INSERT OR REPLACE INTO live_start_grant VALUES (1, ?)", (reference,))
             if not apply:
